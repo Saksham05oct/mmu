@@ -261,6 +261,29 @@ pseudoLRU #(
     .replacement_idx_o(plru_eviction_idx)
 );
 
+// PTE (non-leaf) cache maintenance. Two fixes (komodo-fpga docs/fpga.md, user-space corruption):
+//  1. A flush (sfence.vma / hfence / satp write) used to be the last branch of the if/else chain,
+//     so a flush pulse that coincided with a fill or a hit update was silently dropped and stale
+//     non-leaf entries survived the fence. Flushes now take priority.
+//  2. A walk that is in flight when a flush happens keeps running (the TLB drops its result) and
+//     used to fill the cache afterwards with PTEs read before the fence. Such a walk no longer
+//     fills the cache.
+// A stale entry is tagged with the physical address of a page-table page that Linux frees and
+// reuses for another process: later walks then follow the old next-level table (spurious page
+// faults on valid mappings, wrong physical pages in user space).
+logic ptw_flush_any;
+logic walk_flushed_q;
+assign ptw_flush_any = csr_ptw_comm_i.flush | csr_ptw_comm_i.flush_satp | csr_ptw_comm_i.flush_vsatp | csr_ptw_comm_i.flush_hgatp;
+always_ff @(posedge clk_i, negedge rstn_i) begin
+    if (!rstn_i) begin
+        walk_flushed_q <= 1'b0;
+    end else if (current_state == S_READY) begin
+        walk_flushed_q <= 1'b0;                 // a walk that starts now reads after the fence
+    end else if (ptw_flush_any) begin
+        walk_flushed_q <= 1'b1;
+    end
+end
+
 always_ff @(posedge clk_i, negedge rstn_i) begin
     if (!rstn_i) begin
         for (int i = 0; i < PTW_CACHE_SIZE; i++) begin
@@ -269,30 +292,7 @@ always_ff @(posedge clk_i, negedge rstn_i) begin
         end
     end else begin
         access_hit <= 1'b0;
-        // Only cache non-leaf PTEs that the walk will actually follow: entries that raise a
-        // page fault (e.g. reserved A/D/U bits set on a non-leaf PTE) must never be cached,
-        // otherwise later walks take the S_REQ cache-hit shortcut and skip the invalid_pte
-        // check, losing the fault. Last-level entries are never consumed by that shortcut.
-        if (dmem_ptw_comm_i.resp.valid && is_pte_table && !invalid_pte &&
-            (count_q < $unsigned(LEVELS-1)) && !pte_cache_hit) begin
-            if (full_cache) begin
-                ptecache_entry[plru_eviction_idx].valid <= 1'b1;
-                ptecache_entry[plru_eviction_idx].g_enable <= is_virtualized_env & is_g_stage_q;
-                ptecache_entry[plru_eviction_idx].vs_enable <= is_virtualized_env & is_vs_stage;
-                ptecache_entry[plru_eviction_idx].tags <= pte_addr;
-                ptecache_entry[plru_eviction_idx].data <= pte.ppn;
-            end else begin
-                ptecache_entry[priorityEncoder_idx].valid <= 1'b1;
-                ptecache_entry[priorityEncoder_idx].g_enable <= is_virtualized_env & is_g_stage_q;
-                ptecache_entry[priorityEncoder_idx].vs_enable <= is_virtualized_env & is_vs_stage;
-                ptecache_entry[priorityEncoder_idx].tags <= pte_addr;
-                ptecache_entry[priorityEncoder_idx].data <= pte.ppn;
-            end
-        end
-        else if (pte_cache_hit && ((current_state == S_REQ) && !(is_virtualized_env & is_vs_stage & (~allow_vs_req_q)))) begin
-            access_hit <= 1'b1;
-        end
-        else if (csr_ptw_comm_i.flush) begin
+        if (csr_ptw_comm_i.flush) begin
             for (int i = 0; i < PTW_CACHE_SIZE; i++) begin
                 ptecache_entry[i].valid <= 1'b0;
             end
@@ -311,6 +311,29 @@ always_ff @(posedge clk_i, negedge rstn_i) begin
             for (int i = 0; i < PTW_CACHE_SIZE; i++) begin
                 if(ptecache_entry[i].g_enable) ptecache_entry[i].valid <= 1'b0;
             end
+        end
+        // Only cache non-leaf PTEs that the walk will actually follow: entries that raise a
+        // page fault (e.g. reserved A/D/U bits set on a non-leaf PTE) must never be cached,
+        // otherwise later walks take the S_REQ cache-hit shortcut and skip the invalid_pte
+        // check, losing the fault. Last-level entries are never consumed by that shortcut.
+        else if (dmem_ptw_comm_i.resp.valid && is_pte_table && !invalid_pte &&
+                 (count_q < $unsigned(LEVELS-1)) && !pte_cache_hit && !walk_flushed_q) begin
+            if (full_cache) begin
+                ptecache_entry[plru_eviction_idx].valid <= 1'b1;
+                ptecache_entry[plru_eviction_idx].g_enable <= is_virtualized_env & is_g_stage_q;
+                ptecache_entry[plru_eviction_idx].vs_enable <= is_virtualized_env & is_vs_stage;
+                ptecache_entry[plru_eviction_idx].tags <= pte_addr;
+                ptecache_entry[plru_eviction_idx].data <= pte.ppn;
+            end else begin
+                ptecache_entry[priorityEncoder_idx].valid <= 1'b1;
+                ptecache_entry[priorityEncoder_idx].g_enable <= is_virtualized_env & is_g_stage_q;
+                ptecache_entry[priorityEncoder_idx].vs_enable <= is_virtualized_env & is_vs_stage;
+                ptecache_entry[priorityEncoder_idx].tags <= pte_addr;
+                ptecache_entry[priorityEncoder_idx].data <= pte.ppn;
+            end
+        end
+        else if (pte_cache_hit && ((current_state == S_REQ) && !(is_virtualized_env & is_vs_stage & (~allow_vs_req_q)))) begin
+            access_hit <= 1'b1;
         end
     end
 end
