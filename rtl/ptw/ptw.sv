@@ -595,7 +595,10 @@ always_comb begin
           vs_pte_addr_reg_d = aux_pte_addr[SIZE_VADDR:0] ; // For Sv39: (r_pte.ppn << 12) + (vpn_idx << 3)
           count_d = '0;
           virt_level_d   = count_q;
-          guest_pte_d.ppn = resp_ppn;
+          // Preserve the high GPA bits on a fault and keep the resolved
+          // low PPN bits (which include the VPN bits for superpages).
+          guest_pte_d.ppn = {aux_pte_addr[12+PPN_SIZE-1:SIZE_VADDR+1],
+                             resp_ppn[SIZE_VADDR-12:0]};
           guest_pte_d.rfs = r_pte.rfs;
           guest_pte_d.pbmt = g_stage_only ? 2'b00 : r_pte.pbmt;
           guest_pte_d.d = g_stage_only ? 1'b1 : r_pte.d;
