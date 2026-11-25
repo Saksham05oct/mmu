@@ -61,6 +61,8 @@ logic [TLB_ENTRIES-1:0] clear_mask;
 logic [TLB_IDX_SIZE-1:0] write_idx;
 tlb_req_tmp_storage_t tlb_req_tmp;
 
+logic two_stage_napot;
+assign two_stage_napot = tlb_req_tmp.vs_enable & tlb_req_tmp.g_enable & ptw_tlb_comm_i.resp.pte.n;
 assign write_idx = tlb_req_tmp.write_idx; // stored write_idx with the eviction idx (calculated in the first cycle of the req)
 always_ff @(posedge clk_i, negedge rstn_i) begin
     if(~rstn_i) begin
@@ -76,7 +78,11 @@ always_ff @(posedge clk_i, negedge rstn_i) begin
             tlb_entries[write_idx].vpn <= tlb_req_tmp.vpn;
             tlb_entries[write_idx].asid <= tlb_req_tmp.asid;
             tlb_entries[write_idx].vmid <= tlb_req_tmp.vmid;
-            tlb_entries[write_idx].ppn <= ptw_tlb_comm_i.resp.pte.ppn;
+            // A G-stage NAPOT leaf under a two-stage entry: the entry maps one 4 KiB
+            // page (the VS page may be smaller than 64 KiB), so store that page's
+            // PPN, whose low bits are the GPA's, and drop the NAPOT flag.
+            tlb_entries[write_idx].ppn <= (two_stage_napot) ? {ptw_tlb_comm_i.resp.pte.ppn[PPN_SIZE-1:NAPOT_BITS], ptw_tlb_comm_i.resp.guest_pte.ppn[NAPOT_BITS-1:0]}
+                                                            : ptw_tlb_comm_i.resp.pte.ppn;
             tlb_entries[write_idx].level <= ptw_tlb_comm_i.resp.level;
             tlb_entries[write_idx].dirty <= ptw_tlb_comm_i.resp.pte.d;
             tlb_entries[write_idx].access <= ptw_tlb_comm_i.resp.pte.a;
@@ -91,7 +97,7 @@ always_ff @(posedge clk_i, negedge rstn_i) begin
             tlb_entries[write_idx].g_stage_error <= ptw_tlb_comm_i.resp.g_stage_error;
             tlb_entries[write_idx].nempty <= 1'b1;
             tlb_entries[write_idx].pbmt <= ptw_tlb_comm_i.resp.pte.pbmt;
-            tlb_entries[write_idx].napot <= ptw_tlb_comm_i.resp.pte.n;
+            tlb_entries[write_idx].napot <= ptw_tlb_comm_i.resp.pte.n & ~two_stage_napot;
             // Tag the entry with the translation mode of the request that missed,
             // not the current one: the mode can change while the walk is in flight.
             tlb_entries[write_idx].g_enable <= tlb_req_tmp.g_enable;
@@ -113,10 +119,8 @@ end
 // CAM, TLB READ LOGIC
 ///////////////////////////////
 
-logic [TLB_ENTRIES-1:0] hits_g, hits_m, hits_k, hits_cam;
-logic hit_g, hit_m, hit_k, hit_cam;
-logic [TLB_ENTRIES-1:0] virt_hits_g, virt_hits_m, virt_hits_k;
-logic virt_hit_g, virt_hit_m, virt_hit_k;
+logic [TLB_ENTRIES-1:0] hits_cam;
+logic hit_cam;
 logic [TLB_IDX_SIZE-1:0] hit_idx;
 
 logic [VPN_MAX_SIZE:0] cache_vpn;
@@ -126,46 +130,45 @@ assign cache_asid = cache_tlb_comm_i.req.asid;
 logic [ASID_SIZE-2-1:0] cache_vmid;
 assign cache_vmid = cache_tlb_comm_i.req.vmid;
 
+// Page size an entry covers. A two-stage entry maps the intersection of its
+// VS-stage page (virt_level) and its G-stage page (level), i.e. the smaller of
+// the two; KILO_PAGE has the largest encoding. Using the G-stage size alone let
+// one 4 KiB VS page hit for every VS page inside the same G-stage superpage.
+function automatic logic [1:0] entry_level(input tlb_entry_t e);
+    if (e.vs_enable && e.g_enable && (e.virt_level > e.level)) return e.virt_level;
+    return e.level;
+endfunction
+
+// VPN bits below the entry's page size: they are not compared on a lookup and
+// they are taken from the request when forming the PPN.
+function automatic logic [VPN_MAX_SIZE-1:0] entry_offset_mask(input tlb_entry_t e);
+    case (entry_level(e))
+        GIGA_PAGE: return VPN_MAX_SIZE'((1 << (2*PAGE_LVL_BITS)) - 1);
+        MEGA_PAGE: return VPN_MAX_SIZE'((1 << PAGE_LVL_BITS) - 1);
+        default:   return e.napot ? VPN_MAX_SIZE'((1 << NAPOT_BITS) - 1) : '0;
+    endcase
+endfunction
+
+// VPN bits a request carries: a G-stage-only request translates a GPA (Sv39x4,
+// two more bits), every other request a Sv39 VA.
+logic [VPN_MAX_SIZE-1:0] vpn_cmp_mask;
+assign vpn_cmp_mask = (is_virtualized_env & g_enable & ~vs_enable) ? '1 : VPN_MAX_SIZE'({VPN_SIZE{1'b1}});
+
 always_comb begin
-    int i;
-    if(is_virtualized_env & g_enable & ~vs_enable) begin
-        for (i = 0; i < TLB_ENTRIES; i++) begin
-            hits_g[i] = (((tlb_entries[i].vs_enable == vs_enable) && (tlb_entries[i].g_enable == g_enable)) && (tlb_entries[i].vpn[28:18] == cache_vpn[28:18]) && (tlb_entries[i].vmid == cache_vmid) && tlb_entries[i].nempty && (tlb_entries[i].level == GIGA_PAGE)) ? 1'b1 : 1'b0;
-            hits_m[i] = (((tlb_entries[i].vs_enable == vs_enable) && (tlb_entries[i].g_enable == g_enable)) && (tlb_entries[i].vpn[28:9] == cache_vpn[28:9]) && (tlb_entries[i].vmid == cache_vmid) && tlb_entries[i].nempty && (tlb_entries[i].level == MEGA_PAGE)) ? 1'b1 : 1'b0;
-            hits_k[i] = (((tlb_entries[i].vs_enable == vs_enable) && (tlb_entries[i].g_enable == g_enable)) && (tlb_entries[i].napot ? (tlb_entries[i].vpn[28:NAPOT_BITS] == cache_vpn[28:NAPOT_BITS]) : (tlb_entries[i].vpn[28:0] == cache_vpn[28:0])) && (tlb_entries[i].vmid == cache_vmid) && tlb_entries[i].nempty && (tlb_entries[i].level == KILO_PAGE)) ? 1'b1 : 1'b0;
-            virt_hits_g[i] = (((tlb_entries[i].vs_enable == vs_enable) && (tlb_entries[i].g_enable == g_enable)) && (tlb_entries[i].vpn[28:18] == cache_vpn[28:18]) && (tlb_entries[i].vmid == cache_vmid) && tlb_entries[i].nempty && (tlb_entries[i].virt_level == GIGA_PAGE)) ? 1'b1 : 1'b0;
-            virt_hits_m[i] = (((tlb_entries[i].vs_enable == vs_enable) && (tlb_entries[i].g_enable == g_enable)) && (tlb_entries[i].vpn[28:9] == cache_vpn[28:9]) && (tlb_entries[i].vmid == cache_vmid) && tlb_entries[i].nempty && (tlb_entries[i].virt_level == MEGA_PAGE)) ? 1'b1 : 1'b0;
-            virt_hits_k[i] = (((tlb_entries[i].vs_enable == vs_enable) && (tlb_entries[i].g_enable == g_enable)) && (tlb_entries[i].vpn[28:0] == cache_vpn[28:0]) && (tlb_entries[i].vmid == cache_vmid) && tlb_entries[i].nempty && (tlb_entries[i].virt_level == KILO_PAGE)) ? 1'b1 : 1'b0;
+    for (int i = 0; i < TLB_ENTRIES; i++) begin
+        automatic logic mode_ok, id_ok, vpn_ok;
+        if (is_virtualized_env) begin
+            mode_ok = (tlb_entries[i].vs_enable == vs_enable) && (tlb_entries[i].g_enable == g_enable);
+            id_ok   = (tlb_entries[i].vmid == cache_vmid);
+        end else begin
+            mode_ok = !(tlb_entries[i].vs_enable || tlb_entries[i].g_enable);
+            id_ok   = (tlb_entries[i].asid == cache_asid);
         end
-    end else if(is_virtualized_env) begin
-        for (i = 0; i < TLB_ENTRIES; i++) begin
-            hits_g[i] = (((tlb_entries[i].vs_enable == vs_enable) && (tlb_entries[i].g_enable == g_enable)) && (tlb_entries[i].vpn[26:18] == cache_vpn[26:18]) && (tlb_entries[i].vmid == cache_vmid) && tlb_entries[i].nempty && (tlb_entries[i].level == GIGA_PAGE)) ? 1'b1 : 1'b0;
-            hits_m[i] = (((tlb_entries[i].vs_enable == vs_enable) && (tlb_entries[i].g_enable == g_enable)) && (tlb_entries[i].vpn[26:9] == cache_vpn[26:9]) && (tlb_entries[i].vmid == cache_vmid) && tlb_entries[i].nempty && (tlb_entries[i].level == MEGA_PAGE)) ? 1'b1 : 1'b0;
-            hits_k[i] = (((tlb_entries[i].vs_enable == vs_enable) && (tlb_entries[i].g_enable == g_enable)) && (tlb_entries[i].napot ? (tlb_entries[i].vpn[26:NAPOT_BITS] == cache_vpn[26:NAPOT_BITS]) : (tlb_entries[i].vpn[26:0] == cache_vpn[26:0])) && (tlb_entries[i].vmid == cache_vmid) && tlb_entries[i].nempty && (tlb_entries[i].level == KILO_PAGE)) ? 1'b1 : 1'b0;
-            virt_hits_g[i] = (((tlb_entries[i].vs_enable == vs_enable) && (tlb_entries[i].g_enable == g_enable)) && (tlb_entries[i].vpn[26:18] == cache_vpn[26:18]) && (tlb_entries[i].vmid == cache_vmid) && tlb_entries[i].nempty && (tlb_entries[i].virt_level == GIGA_PAGE)) ? 1'b1 : 1'b0;
-            virt_hits_m[i] = (((tlb_entries[i].vs_enable == vs_enable) && (tlb_entries[i].g_enable == g_enable)) && (tlb_entries[i].vpn[26:9] == cache_vpn[26:9]) && (tlb_entries[i].vmid == cache_vmid) && tlb_entries[i].nempty && (tlb_entries[i].virt_level == MEGA_PAGE)) ? 1'b1 : 1'b0;
-            virt_hits_k[i] = (((tlb_entries[i].vs_enable == vs_enable) && (tlb_entries[i].g_enable == g_enable)) && (tlb_entries[i].vpn[26:0] == cache_vpn[26:0]) && (tlb_entries[i].vmid == cache_vmid) && tlb_entries[i].nempty && (tlb_entries[i].virt_level == KILO_PAGE)) ? 1'b1 : 1'b0;
-        end
-    end else begin
-        for (i = 0; i < TLB_ENTRIES; i++) begin
-            hits_g[i] = (!(tlb_entries[i].vs_enable || tlb_entries[i].g_enable) && (tlb_entries[i].vpn[26:18] == cache_vpn[26:18]) && (tlb_entries[i].asid == cache_asid) && tlb_entries[i].nempty && (tlb_entries[i].level == GIGA_PAGE)) ? 1'b1 : 1'b0;
-            hits_m[i] = (!(tlb_entries[i].vs_enable || tlb_entries[i].g_enable) && (tlb_entries[i].vpn[26:9] == cache_vpn[26:9]) && (tlb_entries[i].asid == cache_asid) && tlb_entries[i].nempty && (tlb_entries[i].level == MEGA_PAGE)) ? 1'b1 : 1'b0;
-            hits_k[i] = (!(tlb_entries[i].vs_enable || tlb_entries[i].g_enable) && (tlb_entries[i].napot ? (tlb_entries[i].vpn[26:NAPOT_BITS] == cache_vpn[26:NAPOT_BITS]) : (tlb_entries[i].vpn[26:0] == cache_vpn[26:0])) && (tlb_entries[i].asid == cache_asid) && tlb_entries[i].nempty && (tlb_entries[i].level == KILO_PAGE)) ? 1'b1 : 1'b0;
-            virt_hits_g[i] = '0;
-            virt_hits_m[i] = '0;
-            virt_hits_k[i] = '0;
-        end
+        vpn_ok = ((tlb_entries[i].vpn ^ cache_vpn[VPN_MAX_SIZE-1:0]) & vpn_cmp_mask & ~entry_offset_mask(tlb_entries[i])) == '0;
+        hits_cam[i] = mode_ok && id_ok && vpn_ok && tlb_entries[i].nempty;
     end
 end
-assign hits_cam = hits_g | hits_m | hits_k; // at maximun, only one element of the hits_cam array will have a 1
-assign hit_k = |hits_k;
-assign hit_m = |hits_m;
-assign hit_g = |hits_g;
 assign hit_cam = |hits_cam;
-
-assign virt_hit_k = |virt_hits_k;
-assign virt_hit_m = |virt_hits_m;
-assign virt_hit_g = |virt_hits_g;
 
 // encodes the hit index
 logic found;
@@ -503,37 +506,41 @@ assign guest_xcpt_ld = (vm_enable && (tlb_entries[hit_idx].vs_enable || tlb_entr
 // PPN ASSIGNAMENT
 ///////////////////////////////
 
-logic [PPN_SIZE-1:0] ppn_k, ppn_m, ppn_g, resp_ppn;
-logic [PPN_SIZE-1:0] guest_ppn_k, guest_ppn_m, guest_ppn_g, guest_ppn;
+logic [PPN_SIZE-1:0] resp_ppn, guest_ppn, hit_offset_mask;
 
-// We receive superpages from PTW as if they were 4KB pages (implementation decision in LowRisc)
-// For example 2MB ppn 1 is encoded as 100000000b -> 512 in 4KB pages
-// therefore, it is required exctracting the page number in its real size and fill the 0s with the 
-// corresponding bits of the vpn to get the correct translation
+// The PTW returns superpages as the PPN of the accessed 4 KiB page. Everything
+// below the entry's page size comes from the request, and all of it is taken
+// from the hit entry: mixing in terms gated by "some entry of size X hit"
+// merged PPNs when two entries of different sizes matched the same address.
+assign hit_offset_mask = PPN_SIZE'(entry_offset_mask(tlb_entries[hit_idx]));
 
-assign guest_ppn_k = tlb_entries[hit_idx].g_enable ? tlb_entries[hit_idx].guest_ppn : '0;
-// The concatenations below are PPN_SIZE + PAGE_LVL_BITS (or + 2*PAGE_LVL_BITS) wide;
-// only the low PPN_SIZE bits are wanted, so truncate explicitly.
-assign guest_ppn_m = tlb_entries[hit_idx].g_enable ? PPN_SIZE'({tlb_entries[hit_idx].guest_ppn >> PAGE_LVL_BITS, cache_vpn[PAGE_LVL_BITS-1:0]}) : '0;
-assign guest_ppn_g = tlb_entries[hit_idx].g_enable ? PPN_SIZE'({tlb_entries[hit_idx].guest_ppn >> (PAGE_LVL_BITS * 2), cache_vpn[PAGE_LVL_BITS*2-1:0]}) : '0;
-assign guest_ppn = tlb_entries[hit_idx].g_enable ?
-    (((guest_ppn_k & {PPN_SIZE{virt_hit_k & vm_enable & ~passthrough}}) | (guest_ppn_m & {PPN_SIZE{virt_hit_m & vm_enable & ~passthrough}})) |
-    ((guest_ppn_g & {PPN_SIZE{virt_hit_g & vm_enable & ~passthrough}}) | 
-    ((~tlb_entries[hit_idx].vs_enable) ? 
-    {{(PPN_SIZE-VPN_MAX_SIZE-1){1'b0}}, cache_vpn & {(VPN_MAX_SIZE+1){~(vm_enable & ~passthrough)}}}:
-    {{(PPN_SIZE-VPN_SIZE-1){1'b0}}, cache_vpn[VPN_SIZE:0] & {(VPN_SIZE+1){~(vm_enable & ~passthrough)}}}))) : '0;
+always_comb begin
+    if (!(vm_enable & ~passthrough)) begin
+        resp_ppn = (tlb_entries[hit_idx].g_enable & ~tlb_entries[hit_idx].vs_enable) ? PPN_SIZE'(cache_vpn)
+                                                                                     : PPN_SIZE'(cache_vpn[VPN_SIZE:0]);
+    end else if (hit_cam) begin
+        resp_ppn = (tlb_entries[hit_idx].ppn & ~hit_offset_mask) | (PPN_SIZE'(cache_vpn) & hit_offset_mask);
+    end else begin
+        resp_ppn = '0;
+    end
+end
 
-assign ppn_k = tlb_entries[hit_idx].napot ? {tlb_entries[hit_idx].ppn[PPN_SIZE-1:NAPOT_BITS], cache_vpn[NAPOT_BITS-1:0]} : tlb_entries[hit_idx].ppn;
-assign ppn_m = (tlb_entries[hit_idx].vs_enable || tlb_entries[hit_idx].g_enable) ? PPN_SIZE'({tlb_entries[hit_idx].ppn >> PAGE_LVL_BITS, guest_ppn[PAGE_LVL_BITS-1:0]})
-                                  : PPN_SIZE'({tlb_entries[hit_idx].ppn >> PAGE_LVL_BITS, cache_vpn[PAGE_LVL_BITS-1:0]});
-assign ppn_g = (tlb_entries[hit_idx].vs_enable || tlb_entries[hit_idx].g_enable) ? PPN_SIZE'({tlb_entries[hit_idx].ppn >> (PAGE_LVL_BITS * 2), guest_ppn[PAGE_LVL_BITS*2-1:0]})
-                                  : PPN_SIZE'({tlb_entries[hit_idx].ppn >> (PAGE_LVL_BITS * 2), cache_vpn[PAGE_LVL_BITS*2-1:0]});
-assign resp_ppn =
-        ((ppn_k & {PPN_SIZE{hit_k & vm_enable & ~passthrough}}) | (ppn_m & {PPN_SIZE{hit_m & vm_enable & ~passthrough}})) |
-        ((ppn_g & {PPN_SIZE{hit_g & vm_enable & ~passthrough}}) | 
-        ((tlb_entries[hit_idx].g_enable & ~tlb_entries[hit_idx].vs_enable) ? 
-        {{(PPN_SIZE-VPN_MAX_SIZE-1){1'b0}}, cache_vpn & {(VPN_MAX_SIZE+1){~(vm_enable & ~passthrough)}}}:
-        {{(PPN_SIZE-VPN_SIZE-1){1'b0}}, cache_vpn[VPN_SIZE:0] & {(VPN_SIZE+1){~(vm_enable & ~passthrough)}}}));
+// Guest physical page, used by the requester for htval/mtval2 on guest-page faults.
+always_comb begin
+    if (!tlb_entries[hit_idx].g_enable) begin
+        guest_ppn = '0;
+    end else if (!(vm_enable & ~passthrough)) begin
+        guest_ppn = (~tlb_entries[hit_idx].vs_enable) ? PPN_SIZE'(cache_vpn) : PPN_SIZE'(cache_vpn[VPN_SIZE:0]);
+    end else if (!hit_cam) begin
+        guest_ppn = '0;
+    end else if (!tlb_entries[hit_idx].vs_enable) begin
+        guest_ppn = PPN_SIZE'(cache_vpn);                    // G-stage only: GPA = VA
+    end else if (tlb_entries[hit_idx].g_stage_error) begin
+        guest_ppn = tlb_entries[hit_idx].guest_ppn;          // the page the G-stage faulted on
+    end else begin
+        guest_ppn = (tlb_entries[hit_idx].guest_ppn & ~hit_offset_mask) | (PPN_SIZE'(cache_vpn) & hit_offset_mask);
+    end
+end
 
 // TLB RESPONSE
 ///////////////////////////////
