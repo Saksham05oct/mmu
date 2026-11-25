@@ -226,6 +226,9 @@ typedef struct packed {
     logic [ASID_SIZE-2-1:0]     vmid;       // virtual machine identifier.
     logic                       store;      // Store operation.
     logic                       fetch;      // Fetch operation.
+    logic [1:0]                 prv;        // Privilege level of the request.
+    logic                       vs_enable;  // VS-stage was active for the request.
+    logic                       g_enable;   // G-stage was active for the request.
     logic [TLB_IDX_SIZE-1:0]    write_idx;  // Index where the page requested to the PTW will be stored in the TLB's CAM. 
 } tlb_req_tmp_storage_t;                    // Stored information of the translation request saved on a miss.
 

@@ -92,9 +92,10 @@ always_ff @(posedge clk_i, negedge rstn_i) begin
             tlb_entries[write_idx].nempty <= 1'b1;
             tlb_entries[write_idx].pbmt <= ptw_tlb_comm_i.resp.pte.pbmt;
             tlb_entries[write_idx].napot <= ptw_tlb_comm_i.resp.pte.n;
-            // virtual ppn
-            tlb_entries[write_idx].g_enable <= is_virtualized_env && g_enable;
-            tlb_entries[write_idx].vs_enable <= is_virtualized_env && vs_enable;
+            // Tag the entry with the translation mode of the request that missed,
+            // not the current one: the mode can change while the walk is in flight.
+            tlb_entries[write_idx].g_enable <= tlb_req_tmp.g_enable;
+            tlb_entries[write_idx].vs_enable <= tlb_req_tmp.vs_enable;
             tlb_entries[write_idx].guest_ppn <= ptw_tlb_comm_i.resp.guest_pte.ppn;
             tlb_entries[write_idx].virt_level <= ptw_tlb_comm_i.resp.virt_level;
             tlb_entries[write_idx].virt_dirty <= ptw_tlb_comm_i.resp.guest_pte.d;
@@ -366,6 +367,9 @@ always_ff @(posedge clk_i, negedge rstn_i) begin
         tlb_req_tmp.vmid <= cache_tlb_comm_i.req.vmid;
         tlb_req_tmp.store <= cache_tlb_comm_i.req.store;
         tlb_req_tmp.fetch <= cache_tlb_comm_i.req.instruction;
+        tlb_req_tmp.prv <= cache_tlb_comm_i.priv_lvl;
+        tlb_req_tmp.vs_enable <= vs_enable;
+        tlb_req_tmp.g_enable <= g_enable;
         tlb_req_tmp.write_idx <= eviction_idx;
     end
 end
@@ -377,11 +381,11 @@ always_comb begin
         tlb_ptw_comm_o.req.vpn = tlb_req_tmp.vpn;
         tlb_ptw_comm_o.req.asid = tlb_req_tmp.asid;
         tlb_ptw_comm_o.req.vmid = tlb_req_tmp.vmid;
-        tlb_ptw_comm_o.req.prv = cache_tlb_comm_i.priv_lvl; // note that we send the current cycle prv lvl
+        tlb_ptw_comm_o.req.prv = tlb_req_tmp.prv;
         tlb_ptw_comm_o.req.store = tlb_req_tmp.store;
         tlb_ptw_comm_o.req.fetch = tlb_req_tmp.fetch;
-        tlb_ptw_comm_o.req.en_vs = vs_enable;
-        tlb_ptw_comm_o.req.en_g  = g_enable;
+        tlb_ptw_comm_o.req.en_vs = tlb_req_tmp.vs_enable;
+        tlb_ptw_comm_o.req.en_g  = tlb_req_tmp.g_enable;
     end else begin
         tlb_ptw_comm_o.req = '0;
     end
