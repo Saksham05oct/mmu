@@ -21,7 +21,7 @@
 module bsc_mmu_hpdc_adapter
 import mmu_pkg::*;
 #(
-    parameter int unsigned SID,
+    parameter int unsigned SID = 0,
 
     parameter type hpdcache_req_t = logic,
     parameter type hpdcache_tag_t = logic,
@@ -46,14 +46,20 @@ import mmu_pkg::*;
     input  logic                        ptw_req_not_mapped_i
 );
 
+    // Constant of the request type, used only to query field widths below.
+    // Taking $bits/$size of a port member (req_dcache_o.x) is a hierarchical
+    // name in a constant expression, which some tools reject; a member select
+    // of a parameter is a legal constant expression everywhere.
+    localparam hpdcache_req_t REQ_PROTO = '0;
+
     // Number of bits used in the request's offset address
-    localparam int unsigned ADDR_OFFSET_BITS = $bits(req_dcache_o.addr_offset);
+    localparam int unsigned ADDR_OFFSET_BITS = $bits(REQ_PROTO.addr_offset);
 
     // Number of words in the request
-    localparam int unsigned REQ_WORDS = $size(req_dcache_o.wdata);
+    localparam int unsigned REQ_WORDS = $size(REQ_PROTO.wdata);
 
     // Word size
-    localparam int unsigned WORD_SIZE = $bits(req_dcache_o.wdata[0]);
+    localparam int unsigned WORD_SIZE = $bits(REQ_PROTO.wdata[0]);
 
     // Number of bits used to index the bytes in a word
     localparam int unsigned WORD_BYTE_IDX_SIZE = $clog2(WORD_SIZE/8);
