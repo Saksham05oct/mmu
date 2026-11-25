@@ -596,13 +596,19 @@ always_comb begin
           is_g_stage_d = 1'b1;
           if (g_stage_only) last_g_stage_d = 1'b1;
           vs_count_reg_d = count_q;
-          vs_pte_addr_reg_d = aux_pte_addr[SIZE_VADDR:0] ; // For Sv39: (r_pte.ppn << 12) + (vpn_idx << 3)
+          // GPA the G-stage has to translate next:
+          //  - VS leaf (last_g_stage_q): the GPA of the accessed page, resp_ppn,
+          //    which carries the VA bits below a VS superpage. Using the PTE
+          //    address here translated the superpage's base GPA instead.
+          //  - VS page-table read: the GPA of the PTE, (r_pte.ppn << 12) + (vpn_idx << 3).
+          vs_pte_addr_reg_d = last_g_stage_q ? (SIZE_VADDR+1)'({resp_ppn, 12'b0})
+                                             : aux_pte_addr[SIZE_VADDR:0];
           count_d = '0;
           virt_level_d   = count_q;
-          // Preserve the high GPA bits on a fault and keep the resolved
-          // low PPN bits (which include the VPN bits for superpages).
-          guest_pte_d.ppn = {aux_pte_addr[12+PPN_SIZE-1:SIZE_VADDR+1],
-                             resp_ppn[SIZE_VADDR-12:0]};
+          // Guest physical page reported on a guest-page fault (htval/mtval2):
+          // the accessed page for a VS leaf, the page-table page for a PTE read.
+          // resp_ppn and r_pte.ppn are full PPN_SIZE wide, so no GPA bits are lost.
+          guest_pte_d.ppn = last_g_stage_q ? resp_ppn : r_pte.ppn;
           guest_pte_d.rfs = r_pte.rfs;
           guest_pte_d.pbmt = g_stage_only ? 2'b00 : r_pte.pbmt;
           guest_pte_d.d = g_stage_only ? 1'b1 : r_pte.d;
