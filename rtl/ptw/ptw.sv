@@ -419,7 +419,11 @@ assign ptw_dmem_comm_o.req.data = 64'({pte_wdata.ppn,
 assign resp_err = (current_state == S_ERROR);
 assign resp_val = (current_state == S_DONE) || resp_err;
 
-assign r_resp_ppn = {{(64-(SIZE_VADDR-11)){1'b0}}, pte_addr[SIZE_VADDR:12]}; // pte_addr >> 12
+// PPN of the PTE the walk stopped at. This used to be pte_addr >> 12, which
+// equals r_pte.ppn in every state that reads it (S_DONE, S_ERROR, S_VS_TO_G,
+// S_G_TO_VS) but is only SIZE_VADDR+1 bits wide, so PPN bits 43:30 were lost and
+// a leaf above that range aliased onto a low physical address.
+assign r_resp_ppn = 64'(r_pte.ppn);
 genvar j;
 generate
     for (j = 0; j < (LEVELS-1); j++) begin
