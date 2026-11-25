@@ -62,6 +62,7 @@ typedef enum logic [2:0] {
 
 // Signal declaration
 logic unsigned [$clog2(LEVELS)-1:0] count_d, count_q;
+localparam logic unsigned [$clog2(LEVELS)-1:0] LAST_LVL = $clog2(LEVELS)'(LEVELS-1);
 logic unsigned [$clog2(LEVELS)-1:0] vs_count_reg_d, vs_count_reg_q;
 logic unsigned [$clog2(LEVELS):0] count;
 
@@ -147,11 +148,12 @@ assign vpn_idx = vpn_req[count_q];
 // VPN indexation depending on the page level for G-stage
 genvar g_lvl;
 generate
-    assign g_vpn0_req = g_stage_only ? (r_req.vpn[VPN_MAX_SIZE-1:0] >> ((LEVELS-1)*PAGE_LVL_BITS)) : ({'0, vs_pte_addr_reg_q[SIZE_VADDR-1:12 + ((LEVELS-1)*PAGE_LVL_BITS)]});
+    assign g_vpn0_req = g_stage_only ? (PAGE_LVL_BITS+2)'(r_req.vpn[VPN_MAX_SIZE-1:0] >> ((LEVELS-1)*PAGE_LVL_BITS))
+                                     : (PAGE_LVL_BITS+2)'(vs_pte_addr_reg_q[SIZE_VADDR-1:12 + ((LEVELS-1)*PAGE_LVL_BITS)]);
     assign g_vpn_req[0] = '0;
     for (g_lvl = 1; g_lvl < LEVELS; g_lvl++) begin
         logic [VPN_MAX_SIZE-1:0] g_aux_vpn_req;
-        assign g_aux_vpn_req = ({'0, vs_pte_addr_reg_q[SIZE_VADDR-1:12 + ((LEVELS-g_lvl-1)*PAGE_LVL_BITS)]});
+        assign g_aux_vpn_req = VPN_MAX_SIZE'(vs_pte_addr_reg_q[SIZE_VADDR-1:12 + ((LEVELS-g_lvl-1)*PAGE_LVL_BITS)]);
         assign g_vpn_req[g_lvl] = g_stage_only ? vpn_req[g_lvl] : g_aux_vpn_req[PAGE_LVL_BITS-1:0];
     end
 endgenerate
@@ -229,7 +231,7 @@ always_ff @(posedge clk_i, negedge rstn_i) begin
     end else begin
         if ((current_state == S_WAIT) && dmem_ptw_comm_i.resp.valid) begin
             r_pte <= pte;
-        end else if ((current_state == S_REQ) && pte_cache_hit && (count_q < $unsigned(LEVELS-1)) && !(is_virtualized_env & is_vs_stage & ~allow_vs_req_q)) begin
+        end else if ((current_state == S_REQ) && pte_cache_hit && (count_q < LAST_LVL) && !(is_virtualized_env & is_vs_stage & ~allow_vs_req_q)) begin
             r_pte.ppn <= pte_cache_data; 
         end else if (ptw_ready & tlb_ptw_comm.req.valid) begin
             r_req <= tlb_ptw_comm.req;
@@ -274,7 +276,7 @@ always_ff @(posedge clk_i, negedge rstn_i) begin
         // otherwise later walks take the S_REQ cache-hit shortcut and skip the invalid_pte
         // check, losing the fault. Last-level entries are never consumed by that shortcut.
         if (dmem_ptw_comm_i.resp.valid && is_pte_table && !invalid_pte &&
-            (count_q < $unsigned(LEVELS-1)) && !pte_cache_hit) begin
+            (count_q < LAST_LVL) && !pte_cache_hit) begin
             if (full_cache) begin
                 ptecache_entry[plru_eviction_idx].valid <= 1'b1;
                 ptecache_entry[plru_eviction_idx].g_enable <= is_virtualized_env & is_g_stage_q;
@@ -401,8 +403,7 @@ assign ptw_dmem_comm_o.req.cmd = M_XRD;
 assign ptw_dmem_comm_o.req.typ = MT_D;
 assign ptw_dmem_comm_o.req.addr = pte_addr;
 assign ptw_dmem_comm_o.req.kill = 1'b0;
-assign ptw_dmem_comm_o.req.data = { {(64-$bits(pte_wdata)){1'b0}},
-                                    pte_wdata.ppn, 
+assign ptw_dmem_comm_o.req.data = 64'({pte_wdata.ppn,
                                     pte_wdata.rfs, 
                                     pte_wdata.d,
                                     pte_wdata.a,
@@ -412,7 +413,7 @@ assign ptw_dmem_comm_o.req.data = { {(64-$bits(pte_wdata)){1'b0}},
                                     pte_wdata.w,
                                     pte_wdata.r,
                                     pte_wdata.v
-                                    };
+                                    });
 
 // TLB Response
 assign resp_err = (current_state == S_ERROR);
@@ -429,7 +430,7 @@ generate
                                     r_req.vpn[PAGE_LVL_BITS*(LEVELS-j-1)-1:0]};
         assign resp_ppn_lvl[j] = aux_resp_ppn_lvl[PPN_SIZE-1:0];
         
-        assign g_aux_resp_ppn_lvl = {'0, {r_resp_ppn[63:(LEVELS-j-1)*PAGE_LVL_BITS], vs_pte_addr_reg_q[PAGE_LVL_BITS*(LEVELS-j-1)-1+12:12]}};
+        assign g_aux_resp_ppn_lvl = 64'({r_resp_ppn[63:(LEVELS-j-1)*PAGE_LVL_BITS], vs_pte_addr_reg_q[PAGE_LVL_BITS*(LEVELS-j-1)-1+12:12]});
         assign g_resp_ppn_lvl[j] = g_aux_resp_ppn_lvl[PPN_SIZE-1:0];
     end
 endgenerate
@@ -530,7 +531,7 @@ always_comb begin
         end
         S_REQ : begin
             ptw_dmem_comm_o.req.valid = 1'b1;
-            if (pte_cache_hit && (count_q < $unsigned(LEVELS-1))) begin
+            if (pte_cache_hit && (count_q < LAST_LVL)) begin
                 ptw_dmem_comm_o.req.valid = 1'b0;
                 pmu_ptw_hit_o = 1'b1;
                 count_d = count[1:0];
@@ -566,7 +567,7 @@ always_comb begin
             end else if (dmem_ptw_comm_i.resp.valid) begin
                 if (invalid_pte) begin
                     next_state = S_ERROR;
-                end else if (is_pte_table && (count_q < $unsigned(LEVELS-1))) begin
+                end else if (is_pte_table && (count_q < LAST_LVL)) begin
                     count_d = count[1:0];
                     pmu_ptw_miss_o = 1'b1;
                     next_state = S_REQ;

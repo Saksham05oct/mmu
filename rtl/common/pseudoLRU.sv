@@ -44,7 +44,7 @@ always_comb begin
     access_array = '0; // don't care if no 'in' bits set
     found = 0;
     for (int unsigned i = 0; (i < ENTRIES) && (!found); i++) begin
-        if (i == access_idx_i) begin
+        if (cast_integer(i) == access_idx_i) begin
             access_array[i] = 1'b1;
             found = 1;
         end

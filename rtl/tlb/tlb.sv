@@ -235,7 +235,7 @@ pseudoLRU #(.ENTRIES(TLB_ENTRIES)) tlb_PLRU (
 always_comb begin
     invalid_idx = '0;
     has_invalid_entry = ~tlb_entries[invalid_idx].nempty;
-    while (!has_invalid_entry && (invalid_idx != $unsigned(TLB_ENTRIES-1))) begin
+    while (!has_invalid_entry && (invalid_idx != trunc_tlb_idx_size(TLB_ENTRIES-1))) begin
         invalid_idx = trunc_tlb_idx_size_4in(invalid_idx + 1'b1);
         has_invalid_entry = ~tlb_entries[invalid_idx].nempty;
     end
@@ -278,7 +278,7 @@ always_comb begin
     end else if (clean_tlb) begin // flush invalid entries and cam hit in a non-dirty page when store arrives
         clear_tlb = 1'b1;
         for (int i=0; i<TLB_ENTRIES; ++i) begin
-            if (!tlb_entries[i].valid || (($unsigned(i) == hit_idx) && hit_cam && !store_hit)) begin
+            if (!tlb_entries[i].valid || ((trunc_tlb_idx_size($unsigned(i)) == hit_idx) && hit_cam && !store_hit)) begin
                 clear_mask[i] = 1'b1; // invalidate the TLB entry because we do not have dirty bit on it and is required or entry is invalid
             end 
         end
@@ -508,8 +508,10 @@ logic [PPN_SIZE-1:0] guest_ppn_k, guest_ppn_m, guest_ppn_g, guest_ppn;
 // corresponding bits of the vpn to get the correct translation
 
 assign guest_ppn_k = tlb_entries[hit_idx].g_enable ? tlb_entries[hit_idx].guest_ppn : '0;
-assign guest_ppn_m = tlb_entries[hit_idx].g_enable ? {tlb_entries[hit_idx].guest_ppn >> PAGE_LVL_BITS, cache_vpn[PAGE_LVL_BITS-1:0]} : '0;
-assign guest_ppn_g = tlb_entries[hit_idx].g_enable ? {tlb_entries[hit_idx].guest_ppn >> (PAGE_LVL_BITS * 2), cache_vpn[PAGE_LVL_BITS*2-1:0]} : '0;
+// The concatenations below are PPN_SIZE + PAGE_LVL_BITS (or + 2*PAGE_LVL_BITS) wide;
+// only the low PPN_SIZE bits are wanted, so truncate explicitly.
+assign guest_ppn_m = tlb_entries[hit_idx].g_enable ? PPN_SIZE'({tlb_entries[hit_idx].guest_ppn >> PAGE_LVL_BITS, cache_vpn[PAGE_LVL_BITS-1:0]}) : '0;
+assign guest_ppn_g = tlb_entries[hit_idx].g_enable ? PPN_SIZE'({tlb_entries[hit_idx].guest_ppn >> (PAGE_LVL_BITS * 2), cache_vpn[PAGE_LVL_BITS*2-1:0]}) : '0;
 assign guest_ppn = tlb_entries[hit_idx].g_enable ?
     (((guest_ppn_k & {PPN_SIZE{virt_hit_k & vm_enable & ~passthrough}}) | (guest_ppn_m & {PPN_SIZE{virt_hit_m & vm_enable & ~passthrough}})) |
     ((guest_ppn_g & {PPN_SIZE{virt_hit_g & vm_enable & ~passthrough}}) | 
@@ -518,10 +520,10 @@ assign guest_ppn = tlb_entries[hit_idx].g_enable ?
     {{(PPN_SIZE-VPN_SIZE-1){1'b0}}, cache_vpn[VPN_SIZE:0] & {(VPN_SIZE+1){~(vm_enable & ~passthrough)}}}))) : '0;
 
 assign ppn_k = tlb_entries[hit_idx].napot ? {tlb_entries[hit_idx].ppn[PPN_SIZE-1:NAPOT_BITS], cache_vpn[NAPOT_BITS-1:0]} : tlb_entries[hit_idx].ppn;
-assign ppn_m = (tlb_entries[hit_idx].vs_enable || tlb_entries[hit_idx].g_enable) ? {tlb_entries[hit_idx].ppn >> PAGE_LVL_BITS, guest_ppn[PAGE_LVL_BITS-1:0]}
-                                  : {tlb_entries[hit_idx].ppn >> PAGE_LVL_BITS, cache_vpn[PAGE_LVL_BITS-1:0]};
-assign ppn_g = (tlb_entries[hit_idx].vs_enable || tlb_entries[hit_idx].g_enable) ? {tlb_entries[hit_idx].ppn >> (PAGE_LVL_BITS * 2), guest_ppn[PAGE_LVL_BITS*2-1:0]}
-                                  : {tlb_entries[hit_idx].ppn >> (PAGE_LVL_BITS * 2), cache_vpn[PAGE_LVL_BITS*2-1:0]};
+assign ppn_m = (tlb_entries[hit_idx].vs_enable || tlb_entries[hit_idx].g_enable) ? PPN_SIZE'({tlb_entries[hit_idx].ppn >> PAGE_LVL_BITS, guest_ppn[PAGE_LVL_BITS-1:0]})
+                                  : PPN_SIZE'({tlb_entries[hit_idx].ppn >> PAGE_LVL_BITS, cache_vpn[PAGE_LVL_BITS-1:0]});
+assign ppn_g = (tlb_entries[hit_idx].vs_enable || tlb_entries[hit_idx].g_enable) ? PPN_SIZE'({tlb_entries[hit_idx].ppn >> (PAGE_LVL_BITS * 2), guest_ppn[PAGE_LVL_BITS*2-1:0]})
+                                  : PPN_SIZE'({tlb_entries[hit_idx].ppn >> (PAGE_LVL_BITS * 2), cache_vpn[PAGE_LVL_BITS*2-1:0]});
 assign resp_ppn =
         ((ppn_k & {PPN_SIZE{hit_k & vm_enable & ~passthrough}}) | (ppn_m & {PPN_SIZE{hit_m & vm_enable & ~passthrough}})) |
         ((ppn_g & {PPN_SIZE{hit_g & vm_enable & ~passthrough}}) | 
@@ -553,7 +555,8 @@ assign tlb_cache_comm_o.resp.pbmt = (vm_enable & hit_cam & ~passthrough) ? tlb_e
 
 assign tlb_cache_comm_o.tlb_ready = tlb_ready; 
 
-assign tlb_cache_comm_o.resp.hit_idx = 'h0;
+// Index of the CAM entry that matched (meaningful only when the response is a hit).
+assign tlb_cache_comm_o.resp.hit_idx = 8'(hit_idx);
 
 // PMU EVENTS
 ///////////////////////////////
