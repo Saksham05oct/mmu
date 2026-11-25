@@ -159,7 +159,10 @@ always_comb begin
         automatic logic mode_ok, id_ok, vpn_ok;
         if (is_virtualized_env) begin
             mode_ok = (tlb_entries[i].vs_enable == vs_enable) && (tlb_entries[i].g_enable == g_enable);
-            id_ok   = (tlb_entries[i].vmid == cache_vmid);
+            // VMID tags guest entries. VS-stage translations are also per guest
+            // address space, so they match vsatp.ASID as well (G-stage-only
+            // entries have no ASID).
+            id_ok   = (tlb_entries[i].vmid == cache_vmid) && (!vs_enable || (tlb_entries[i].asid == cache_asid));
         end else begin
             mode_ok = !(tlb_entries[i].vs_enable || tlb_entries[i].g_enable);
             id_ok   = (tlb_entries[i].asid == cache_asid);
