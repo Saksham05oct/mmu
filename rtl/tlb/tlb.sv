@@ -61,6 +61,22 @@ logic [TLB_ENTRIES-1:0] clear_mask;
 logic [TLB_IDX_SIZE-1:0] write_idx;
 tlb_req_tmp_storage_t tlb_req_tmp;
 
+// Sources of the G-stage fields (perms, access, dirty) and the VS-stage fields
+// (virt_*). With hgatp=Bare (VS stage only) the PTW returns the VS leaf in
+// resp.pte and no guest_pte: the VS fields come from resp.pte and the absent
+// G stage is the identity (all permissions, A=D=1).
+logic vs_only_fill;
+pte_t g_fill_pte, vs_fill_pte;
+assign vs_only_fill = tlb_req_tmp.vs_enable & ~tlb_req_tmp.g_enable;
+always_comb begin
+    vs_fill_pte = vs_only_fill ? ptw_tlb_comm_i.resp.pte : ptw_tlb_comm_i.resp.guest_pte;
+    g_fill_pte  = ptw_tlb_comm_i.resp.pte;
+    if (vs_only_fill) begin
+        g_fill_pte.r = 1'b1; g_fill_pte.w = 1'b1; g_fill_pte.x = 1'b1; g_fill_pte.u = 1'b1;
+        g_fill_pte.a = 1'b1; g_fill_pte.d = 1'b1; g_fill_pte.v = 1'b1;
+    end
+end
+
 logic two_stage_napot;
 assign two_stage_napot = tlb_req_tmp.vs_enable & tlb_req_tmp.g_enable & ptw_tlb_comm_i.resp.pte.n;
 assign write_idx = tlb_req_tmp.write_idx; // stored write_idx with the eviction idx (calculated in the first cycle of the req)
@@ -84,17 +100,18 @@ always_ff @(posedge clk_i, negedge rstn_i) begin
             tlb_entries[write_idx].ppn <= (two_stage_napot) ? {ptw_tlb_comm_i.resp.pte.ppn[PPN_SIZE-1:NAPOT_BITS], ptw_tlb_comm_i.resp.guest_pte.ppn[NAPOT_BITS-1:0]}
                                                             : ptw_tlb_comm_i.resp.pte.ppn;
             tlb_entries[write_idx].level <= ptw_tlb_comm_i.resp.level;
-            tlb_entries[write_idx].dirty <= ptw_tlb_comm_i.resp.pte.d;
-            tlb_entries[write_idx].access <= ptw_tlb_comm_i.resp.pte.a;
-            tlb_entries[write_idx].perms.ur <= ptw_tlb_comm_i.resp.pte.r & ptw_tlb_comm_i.resp.pte.u & ptw_tlb_comm_i.resp.pte.v; // this is slightly different
-            tlb_entries[write_idx].perms.uw <= ptw_tlb_comm_i.resp.pte.w & ptw_tlb_comm_i.resp.pte.u & ptw_tlb_comm_i.resp.pte.v;
-            tlb_entries[write_idx].perms.ux <= ptw_tlb_comm_i.resp.pte.x & ptw_tlb_comm_i.resp.pte.u & ptw_tlb_comm_i.resp.pte.v;
-            tlb_entries[write_idx].perms.sr <= ptw_tlb_comm_i.resp.pte.r & !ptw_tlb_comm_i.resp.pte.u & ptw_tlb_comm_i.resp.pte.v;
-            tlb_entries[write_idx].perms.sw <= ptw_tlb_comm_i.resp.pte.w & !ptw_tlb_comm_i.resp.pte.u & ptw_tlb_comm_i.resp.pte.v;
-            tlb_entries[write_idx].perms.sx <= ptw_tlb_comm_i.resp.pte.x & !ptw_tlb_comm_i.resp.pte.u & ptw_tlb_comm_i.resp.pte.v;
+            tlb_entries[write_idx].dirty <= g_fill_pte.d;
+            tlb_entries[write_idx].access <= g_fill_pte.a;
+            tlb_entries[write_idx].perms.ur <= g_fill_pte.r & g_fill_pte.u & g_fill_pte.v; // this is slightly different
+            tlb_entries[write_idx].perms.uw <= g_fill_pte.w & g_fill_pte.u & g_fill_pte.v;
+            tlb_entries[write_idx].perms.ux <= g_fill_pte.x & g_fill_pte.u & g_fill_pte.v;
+            tlb_entries[write_idx].perms.sr <= g_fill_pte.r & !g_fill_pte.u & g_fill_pte.v;
+            tlb_entries[write_idx].perms.sw <= g_fill_pte.w & !g_fill_pte.u & g_fill_pte.v;
+            tlb_entries[write_idx].perms.sx <= g_fill_pte.x & !g_fill_pte.u & g_fill_pte.v;
             tlb_entries[write_idx].valid <= !ptw_tlb_comm_i.resp.error;
             tlb_entries[write_idx].access_fault <= ptw_tlb_comm_i.resp.access_fault;
             tlb_entries[write_idx].g_stage_error <= ptw_tlb_comm_i.resp.g_stage_error;
+            tlb_entries[write_idx].vs_leaf <= ptw_tlb_comm_i.resp.vs_leaf;
             tlb_entries[write_idx].nempty <= 1'b1;
             tlb_entries[write_idx].pbmt <= ptw_tlb_comm_i.resp.pte.pbmt;
             tlb_entries[write_idx].napot <= ptw_tlb_comm_i.resp.pte.n & ~two_stage_napot;
@@ -104,14 +121,14 @@ always_ff @(posedge clk_i, negedge rstn_i) begin
             tlb_entries[write_idx].vs_enable <= tlb_req_tmp.vs_enable;
             tlb_entries[write_idx].guest_ppn <= ptw_tlb_comm_i.resp.guest_pte.ppn;
             tlb_entries[write_idx].virt_level <= ptw_tlb_comm_i.resp.virt_level;
-            tlb_entries[write_idx].virt_dirty <= ptw_tlb_comm_i.resp.guest_pte.d;
-            tlb_entries[write_idx].virt_access <= ptw_tlb_comm_i.resp.guest_pte.a;
-            tlb_entries[write_idx].virt_perms.ur <= ptw_tlb_comm_i.resp.guest_pte.r & ptw_tlb_comm_i.resp.guest_pte.u & ptw_tlb_comm_i.resp.guest_pte.v;
-            tlb_entries[write_idx].virt_perms.uw <= ptw_tlb_comm_i.resp.guest_pte.w & ptw_tlb_comm_i.resp.guest_pte.u & ptw_tlb_comm_i.resp.guest_pte.v;
-            tlb_entries[write_idx].virt_perms.ux <= ptw_tlb_comm_i.resp.guest_pte.x & ptw_tlb_comm_i.resp.guest_pte.u & ptw_tlb_comm_i.resp.guest_pte.v;
-            tlb_entries[write_idx].virt_perms.sr <= ptw_tlb_comm_i.resp.guest_pte.r & !ptw_tlb_comm_i.resp.guest_pte.u & ptw_tlb_comm_i.resp.guest_pte.v;
-            tlb_entries[write_idx].virt_perms.sw <= ptw_tlb_comm_i.resp.guest_pte.w & !ptw_tlb_comm_i.resp.guest_pte.u & ptw_tlb_comm_i.resp.guest_pte.v;
-            tlb_entries[write_idx].virt_perms.sx <= ptw_tlb_comm_i.resp.guest_pte.x & !ptw_tlb_comm_i.resp.guest_pte.u & ptw_tlb_comm_i.resp.guest_pte.v;
+            tlb_entries[write_idx].virt_dirty <= vs_fill_pte.d;
+            tlb_entries[write_idx].virt_access <= vs_fill_pte.a;
+            tlb_entries[write_idx].virt_perms.ur <= vs_fill_pte.r & vs_fill_pte.u & vs_fill_pte.v;
+            tlb_entries[write_idx].virt_perms.uw <= vs_fill_pte.w & vs_fill_pte.u & vs_fill_pte.v;
+            tlb_entries[write_idx].virt_perms.ux <= vs_fill_pte.x & vs_fill_pte.u & vs_fill_pte.v;
+            tlb_entries[write_idx].virt_perms.sr <= vs_fill_pte.r & !vs_fill_pte.u & vs_fill_pte.v;
+            tlb_entries[write_idx].virt_perms.sw <= vs_fill_pte.w & !vs_fill_pte.u & vs_fill_pte.v;
+            tlb_entries[write_idx].virt_perms.sx <= vs_fill_pte.x & !vs_fill_pte.u & vs_fill_pte.v;
         end
     end
 end
@@ -145,7 +162,8 @@ function automatic logic [VPN_MAX_SIZE-1:0] entry_offset_mask(input tlb_entry_t 
     case (entry_level(e))
         GIGA_PAGE: return VPN_MAX_SIZE'((1 << (2*PAGE_LVL_BITS)) - 1);
         MEGA_PAGE: return VPN_MAX_SIZE'((1 << PAGE_LVL_BITS) - 1);
-        default:   return e.napot ? VPN_MAX_SIZE'((1 << NAPOT_BITS) - 1) : '0;
+        KILO_PAGE: return e.napot ? VPN_MAX_SIZE'((1 << NAPOT_BITS) - 1) : '0;
+        default:   return '0;
     endcase
 endfunction
 
@@ -189,7 +207,7 @@ end
 // HIT LOGIC
 ///////////////////////////////
 
-logic tlb_hit, tlb_miss, store_hit, vm_enable, tlb_entry_access_is_zero, tlb_entry_dirty_is_zero, tlb_entry_virt_access_is_zero, tlb_entry_virt_dirty_is_zero, passthrough;
+logic tlb_hit, tlb_miss, store_hit, vm_enable, tlb_entry_access_is_zero, tlb_entry_dirty_is_zero, passthrough;
 
 logic read_ok, write_ok, exec_ok, sv_priv_lvl; // value chagned by permission checking logic
 logic virt_read_ok, virt_write_ok, virt_exec_ok;
@@ -201,9 +219,7 @@ assign is_virtualized_env = vs_enable | g_enable;
 assign passthrough = cache_tlb_comm_i.req.passthrough;
 
 assign tlb_entry_access_is_zero = hit_cam && ((tlb_entries[hit_idx].vs_enable == vs_enable) && (tlb_entries[hit_idx].g_enable == g_enable)) ? !tlb_entries[hit_idx].access && tlb_entries[hit_idx].valid : '0;
-assign tlb_entry_virt_access_is_zero = hit_cam && ((tlb_entries[hit_idx].vs_enable == vs_enable) && (tlb_entries[hit_idx].g_enable == g_enable)) ? !tlb_entries[hit_idx].virt_access && tlb_entries[hit_idx].valid : '0;
 assign tlb_entry_dirty_is_zero = hit_cam && ((tlb_entries[hit_idx].vs_enable == vs_enable) && (tlb_entries[hit_idx].g_enable == g_enable)) ? !store_hit && tlb_entries[hit_idx].valid : '0;
-assign tlb_entry_virt_dirty_is_zero = hit_cam && ((tlb_entries[hit_idx].vs_enable == vs_enable) && (tlb_entries[hit_idx].g_enable == g_enable)) ? !(~cache_tlb_comm_i.req.store | (cache_tlb_comm_i.req.store & (tlb_entries[hit_idx].virt_dirty | ~virt_write_ok))) && tlb_entries[hit_idx].valid : '0;
 
 assign tlb_hit = vm_enable && hit_cam && store_hit;
 assign tlb_miss = vm_enable && !(hit_cam);
@@ -485,26 +501,47 @@ end
 assign exec_ok = (sv_priv_lvl & ~is_virtualized_env) ? tlb_entries[hit_idx].perms.sx : tlb_entries[hit_idx].perms.ux;
 
 // Virtual execution permission
-assign virt_exec_ok = (sv_priv_lvl) ? tlb_entries[hit_idx].virt_perms.sx : tlb_entries[hit_idx].virt_perms.ux;
+// A data request that checks execute permission (HLVX) is a load for SUM:
+// with vsstatus.SUM set, VS mode may also use user-executable pages.
+// Instruction fetches from VS mode never may.
+assign virt_exec_ok = (sv_priv_lvl) ? (tlb_entries[hit_idx].virt_perms.sx |
+                                       (~cache_tlb_comm_i.req.instruction & ptw_tlb_comm_i.ptw_vsstatus.sum & tlb_entries[hit_idx].virt_perms.ux))
+                                    : tlb_entries[hit_idx].virt_perms.ux;
+
+// VS-stage page faults, for entries with the VS stage enabled (also when
+// hgatp=Bare; a G-stage-only entry has no VS stage to fault in).
+//  - The walk failed in the VS stage.
+//  - The VS leaf denies the access or has A=0 (or D=0 for a store). This is
+//    checked on hit_cam, not tlb_hit, so a G-stage D=0 cannot hide it, and also
+//    when the G-stage translation of the leaf's GPA failed: the VS-stage fault
+//    comes first. It is skipped only when the G stage failed before the VS leaf
+//    was reached (on a VS page-table read), when virt_* hold no leaf.
+logic vs_entry, vs_leaf_known, vs_walk_error;
+assign vs_entry      = tlb_entries[hit_idx].vs_enable;
+assign vs_leaf_known = vs_entry && (tlb_entries[hit_idx].valid || (tlb_entries[hit_idx].g_stage_error && tlb_entries[hit_idx].vs_leaf));
+assign vs_walk_error = vs_entry && hit_cam && !tlb_entries[hit_idx].valid && !tlb_entries[hit_idx].g_stage_error;
+
+logic vs_xcpt_if, vs_xcpt_st, vs_xcpt_ld;
+assign vs_xcpt_if = vs_walk_error || (vs_leaf_known && hit_cam && (!virt_exec_ok || !tlb_entries[hit_idx].virt_access));
+assign vs_xcpt_st = vs_walk_error || (vs_leaf_known && hit_cam && (!virt_write_ok || !tlb_entries[hit_idx].virt_access || !tlb_entries[hit_idx].virt_dirty));
+assign vs_xcpt_ld = vs_walk_error || (vs_leaf_known && hit_cam && (!virt_read_ok || !tlb_entries[hit_idx].virt_access));
+
+logic native_entry;
+assign native_entry = ~(tlb_entries[hit_idx].vs_enable || tlb_entries[hit_idx].g_enable);
 
 logic xcpt_if, xcpt_st, xcpt_ld;
-assign xcpt_if = (vm_enable &&
-                      ((~(tlb_entries[hit_idx].vs_enable || tlb_entries[hit_idx].g_enable) && ((tlb_hit && (!exec_ok || !tlb_entries[hit_idx].valid)) || tlb_entry_access_is_zero))
-                    || ((~tlb_entries[hit_idx].g_stage_error && tlb_entries[hit_idx].g_enable) && ((tlb_hit && (!virt_exec_ok || !tlb_entries[hit_idx].valid)) || tlb_entry_virt_access_is_zero)))
-                  ) ? 1'b1 : 1'b0;
-assign xcpt_st = (vm_enable &&
-                      ((~(tlb_entries[hit_idx].vs_enable || tlb_entries[hit_idx].g_enable) && ((tlb_hit && (!write_ok || !tlb_entries[hit_idx].valid)) || tlb_entry_access_is_zero || tlb_entry_dirty_is_zero))
-                    || ((~tlb_entries[hit_idx].g_stage_error && tlb_entries[hit_idx].g_enable) && ((tlb_hit && (!virt_write_ok || !tlb_entries[hit_idx].valid)) || tlb_entry_virt_access_is_zero || tlb_entry_virt_dirty_is_zero)))
-                  ) ? 1'b1 : 1'b0;
-assign xcpt_ld = (vm_enable &&
-                      ((~(tlb_entries[hit_idx].vs_enable || tlb_entries[hit_idx].g_enable) && ((tlb_hit && (!read_ok || !tlb_entries[hit_idx].valid)) || tlb_entry_access_is_zero))
-                    || ((~tlb_entries[hit_idx].g_stage_error && tlb_entries[hit_idx].g_enable) && ((tlb_hit && (!virt_read_ok || !tlb_entries[hit_idx].valid)) || tlb_entry_virt_access_is_zero)))
-                  ) ? 1'b1 : 1'b0;
+assign xcpt_if = vm_enable && ((native_entry && ((tlb_hit && (!exec_ok || !tlb_entries[hit_idx].valid)) || tlb_entry_access_is_zero)) || vs_xcpt_if);
+assign xcpt_st = vm_enable && ((native_entry && ((tlb_hit && (!write_ok || !tlb_entries[hit_idx].valid)) || tlb_entry_access_is_zero || tlb_entry_dirty_is_zero)) || vs_xcpt_st);
+assign xcpt_ld = vm_enable && ((native_entry && ((tlb_hit && (!read_ok || !tlb_entries[hit_idx].valid)) || tlb_entry_access_is_zero)) || vs_xcpt_ld);
 
+// G-stage (guest-page) faults, only when there is no VS-stage fault.
 logic guest_xcpt_if, guest_xcpt_st, guest_xcpt_ld;
-assign guest_xcpt_if = (vm_enable && (tlb_entries[hit_idx].vs_enable || tlb_entries[hit_idx].g_enable) && ((tlb_hit && !exec_ok) || ((hit_cam && tlb_entries[hit_idx].g_stage_error) || tlb_entry_access_is_zero))) ? 1'b1 : 1'b0;
-assign guest_xcpt_st = (vm_enable && (tlb_entries[hit_idx].vs_enable || tlb_entries[hit_idx].g_enable) && ((tlb_hit && !write_ok) || ((hit_cam && tlb_entries[hit_idx].g_stage_error) || tlb_entry_access_is_zero || tlb_entry_dirty_is_zero))) ? 1'b1 : 1'b0;
-assign guest_xcpt_ld = (vm_enable && (tlb_entries[hit_idx].vs_enable || tlb_entries[hit_idx].g_enable) && ((tlb_hit && !read_ok) || ((hit_cam && tlb_entries[hit_idx].g_stage_error) || tlb_entry_access_is_zero))) ? 1'b1 : 1'b0;
+assign guest_xcpt_if = vm_enable && tlb_entries[hit_idx].g_enable && !vs_xcpt_if &&
+                       ((tlb_hit && !exec_ok) || (hit_cam && tlb_entries[hit_idx].g_stage_error) || tlb_entry_access_is_zero);
+assign guest_xcpt_st = vm_enable && tlb_entries[hit_idx].g_enable && !vs_xcpt_st &&
+                       ((tlb_hit && !write_ok) || (hit_cam && tlb_entries[hit_idx].g_stage_error) || tlb_entry_access_is_zero || tlb_entry_dirty_is_zero);
+assign guest_xcpt_ld = vm_enable && tlb_entries[hit_idx].g_enable && !vs_xcpt_ld &&
+                       ((tlb_hit && !read_ok) || (hit_cam && tlb_entries[hit_idx].g_stage_error) || tlb_entry_access_is_zero);
 
 // PPN ASSIGNAMENT
 ///////////////////////////////
@@ -562,9 +599,9 @@ assign tlb_cache_comm_o.resp.access_fault = tlb_hit
                                           & ~tlb_entries[hit_idx].valid
                                           & tlb_entries[hit_idx].access_fault;
 
-assign tlb_cache_comm_o.resp.guest_xcpt.load = tlb_entries[hit_idx].g_enable & guest_xcpt_ld;
-assign tlb_cache_comm_o.resp.guest_xcpt.store = tlb_entries[hit_idx].g_enable & guest_xcpt_st;
-assign tlb_cache_comm_o.resp.guest_xcpt.fetch = tlb_entries[hit_idx].g_enable & guest_xcpt_if;
+assign tlb_cache_comm_o.resp.guest_xcpt.load = guest_xcpt_ld;
+assign tlb_cache_comm_o.resp.guest_xcpt.store = guest_xcpt_st;
+assign tlb_cache_comm_o.resp.guest_xcpt.fetch = guest_xcpt_if;
 assign tlb_cache_comm_o.resp.pbmt = (vm_enable & hit_cam & ~passthrough) ? tlb_entries[hit_idx].pbmt : 2'b00;
 
 assign tlb_cache_comm_o.tlb_ready = tlb_ready; 

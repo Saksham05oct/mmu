@@ -164,6 +164,7 @@ typedef struct packed {
     logic                      error; // An error has ocurred with the translation request. Only check if the response is valid.
     logic                      access_fault;    // The error is an access fault, not a page fault.
     logic                      g_stage_error;   // In case the error was during the G stage
+    logic                      vs_leaf;         // The walk reached the VS-stage leaf, so guest_pte is that leaf.
     pte_t                      pte;   // Page table entry.
     pte_t                      guest_pte;   // guest Page table entry.
     logic [$clog2(LEVELS)-1:0] level; // Page entry size: 2'b00 (1 GiB Page), 2'b01 (2 MiB Page), 2'b10 (4 KiB Page). 
@@ -216,6 +217,7 @@ typedef struct packed {
     logic                   vs_enable;
     logic                   access_fault;    // The error is an access fault, not a page fault.
     logic                   g_stage_error;   // In case an error occured during the G stage
+    logic                   vs_leaf;         // virt_* hold the VS-stage leaf (also on a G-stage error).
     logic [1:0]             pbmt;   // Page-based memory type (Svpbmt).
     logic                   napot;  // NAPOT translation contiguity (Svnapot) 
 } tlb_entry_t;                      // TLB page entry.

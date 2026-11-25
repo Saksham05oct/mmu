@@ -449,6 +449,7 @@ assign ptw_tlb_comm.resp.valid = resp_val;
 assign ptw_tlb_comm.resp.error = resp_err;
 assign ptw_tlb_comm.resp.access_fault = access_fault_q;
 assign ptw_tlb_comm.resp.g_stage_error = resp_err & is_g_stage_q;
+assign ptw_tlb_comm.resp.vs_leaf = last_g_stage_q;
 assign ptw_tlb_comm.resp.level = count_q;
 assign ptw_tlb_comm.resp.pte.n = r_pte.n;
 assign ptw_tlb_comm.resp.pte.pbmt = (r_pte.pbmt > guest_pte_q.pbmt) ? r_pte.pbmt : guest_pte_q.pbmt;
