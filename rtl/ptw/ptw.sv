@@ -190,6 +190,7 @@ assign pte.v = valid_pte_lvl[count_q];
 
 assign invalid_pte = ((pte.n && is_pte_leaf && (pte.ppn[NAPOT_BITS-1:0] != NAPOT_PPN_ENCODING)) ||
                       (dmem_ptw_comm_i.resp.data[60:54] != 7'b0) ||        // Bits Reserved [60:54]
+                      (is_pte_table && pte.n) ||                            // Non-leaf PTE: N (Svnapot) must be zero
                       (is_pte_table && (pte.pbmt != 2'b00)) ||              // Non-leaf PTE: PBMT must be zero
                       (is_pte_leaf  && (pte.pbmt == 2'b11)) ||              // PBMT=11 always reserved
                       (is_pte_leaf  && (pte.pbmt != 2'b00) && ~is_vs_stage && !csr_ptw_comm_i.menvcfg_pbmte) || // S/G-stage: PBMT reserved when menvcfg.PBMTE=0
