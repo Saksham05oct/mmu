@@ -474,6 +474,10 @@ assign ptw_tlb_comm.resp.error = resp_err;
 assign ptw_tlb_comm.resp.access_fault = access_fault_q;
 assign ptw_tlb_comm.resp.g_stage_error = resp_err & is_g_stage_q;
 assign ptw_tlb_comm.resp.vs_leaf = last_g_stage_q;
+// S_VS_TO_G loads vs_pte_addr_reg with the GPA the G-stage translates: the VS
+// PTE's GPA for a page-table read (low bits vpn_idx << 3), or the accessed
+// page (low bits 0) for the leaf. Only meaningful for the former.
+assign ptw_tlb_comm.resp.guest_pte_off = last_g_stage_q ? 12'b0 : 12'(vs_pte_addr_reg_q[11:0]);
 assign ptw_tlb_comm.resp.level = count_q;
 assign ptw_tlb_comm.resp.pte.n = r_pte.n;
 assign ptw_tlb_comm.resp.pte.pbmt = (r_pte.pbmt > guest_pte_q.pbmt) ? r_pte.pbmt : guest_pte_q.pbmt;

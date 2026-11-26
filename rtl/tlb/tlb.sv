@@ -112,6 +112,7 @@ always_ff @(posedge clk_i, negedge rstn_i) begin
             tlb_entries[write_idx].access_fault <= ptw_tlb_comm_i.resp.access_fault;
             tlb_entries[write_idx].g_stage_error <= ptw_tlb_comm_i.resp.g_stage_error;
             tlb_entries[write_idx].vs_leaf <= ptw_tlb_comm_i.resp.vs_leaf;
+            tlb_entries[write_idx].guest_pte_off <= ptw_tlb_comm_i.resp.guest_pte_off;
             tlb_entries[write_idx].nempty <= 1'b1;
             tlb_entries[write_idx].pbmt <= ptw_tlb_comm_i.resp.pte.pbmt;
             tlb_entries[write_idx].napot <= ptw_tlb_comm_i.resp.pte.n & ~two_stage_napot;
@@ -620,6 +621,14 @@ assign tlb_cache_comm_o.resp.access_fault = af_entry & ~vs_leaf_xcpt_req;
 assign tlb_cache_comm_o.resp.guest_xcpt.load = guest_xcpt_ld;
 assign tlb_cache_comm_o.resp.guest_xcpt.store = guest_xcpt_st;
 assign tlb_cache_comm_o.resp.guest_xcpt.fetch = guest_xcpt_if;
+// The G-stage fault happened on the implicit read of a VS-stage PTE: guest_ppn
+// is that page-table page and guest_pte_off the PTE's offset in it.
+logic guest_implicit;
+assign guest_implicit = vm_enable & ~passthrough & hit_cam
+                      & tlb_entries[hit_idx].g_enable & tlb_entries[hit_idx].vs_enable
+                      & tlb_entries[hit_idx].g_stage_error & ~tlb_entries[hit_idx].vs_leaf;
+assign tlb_cache_comm_o.resp.guest_implicit = guest_implicit;
+assign tlb_cache_comm_o.resp.guest_pte_off = guest_implicit ? tlb_entries[hit_idx].guest_pte_off : 12'b0;
 assign tlb_cache_comm_o.resp.pbmt = (vm_enable & hit_cam & ~passthrough) ? tlb_entries[hit_idx].pbmt : 2'b00;
 
 assign tlb_cache_comm_o.tlb_ready = tlb_ready; 

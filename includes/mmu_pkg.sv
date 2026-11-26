@@ -127,6 +127,12 @@ typedef struct packed {
                                        // to an address outside mapped memory, so the exception
                                        // is an access fault rather than a page fault.
     tlb_ex_t             guest_xcpt; // Exceptions produced by the guest ppn in virtualized case.
+    logic                guest_implicit; // Qualifies guest_xcpt: the G-stage fault was on the implicit
+                                         // read of a VS-stage PTE, not on the accessed page. guest_ppn
+                                         // is then the page-table page, and the faulting GPA (htval/mtval2
+                                         // << 2) is {guest_ppn, guest_pte_off}; htinst/mtinst take the
+                                         // implicit-access pseudoinstruction.
+    logic [11:0]         guest_pte_off;  // Byte offset of that PTE in its page; 0 unless guest_implicit.
     logic [7:0]          hit_idx;   // CAM hit index of the translation request.
 } tlb_cache_resp_t;                 // Translation response.
 
@@ -165,6 +171,7 @@ typedef struct packed {
     logic                      access_fault;    // The error is an access fault, not a page fault.
     logic                      g_stage_error;   // In case the error was during the G stage
     logic                      vs_leaf;         // The walk reached the VS-stage leaf, so guest_pte is that leaf.
+    logic [11:0]               guest_pte_off;   // On a G-stage error before vs_leaf: byte offset of the VS PTE being read.
     pte_t                      pte;   // Page table entry.
     pte_t                      guest_pte;   // guest Page table entry.
     logic [$clog2(LEVELS)-1:0] level; // Page entry size: 2'b00 (1 GiB Page), 2'b01 (2 MiB Page), 2'b10 (4 KiB Page). 
@@ -218,6 +225,7 @@ typedef struct packed {
     logic                   access_fault;    // The error is an access fault, not a page fault.
     logic                   g_stage_error;   // In case an error occured during the G stage
     logic                   vs_leaf;         // virt_* hold the VS-stage leaf (also on a G-stage error).
+    logic [11:0]            guest_pte_off;   // Byte offset of the VS PTE whose implicit read hit the G-stage error.
     logic [1:0]             pbmt;   // Page-based memory type (Svpbmt).
     logic                   napot;  // NAPOT translation contiguity (Svnapot) 
 } tlb_entry_t;                      // TLB page entry.
