@@ -521,26 +521,41 @@ assign vs_entry      = tlb_entries[hit_idx].vs_enable;
 assign vs_leaf_known = vs_entry && (tlb_entries[hit_idx].valid || (tlb_entries[hit_idx].g_stage_error && tlb_entries[hit_idx].vs_leaf));
 assign vs_walk_error = vs_entry && hit_cam && !tlb_entries[hit_idx].valid && !tlb_entries[hit_idx].g_stage_error;
 
+logic vs_leaf_xcpt_if, vs_leaf_xcpt_st, vs_leaf_xcpt_ld;
+assign vs_leaf_xcpt_if = vs_leaf_known && hit_cam && (!virt_exec_ok || !tlb_entries[hit_idx].virt_access);
+assign vs_leaf_xcpt_st = vs_leaf_known && hit_cam && (!virt_write_ok || !tlb_entries[hit_idx].virt_access || !tlb_entries[hit_idx].virt_dirty);
+assign vs_leaf_xcpt_ld = vs_leaf_known && hit_cam && (!virt_read_ok || !tlb_entries[hit_idx].virt_access);
+
 logic vs_xcpt_if, vs_xcpt_st, vs_xcpt_ld;
-assign vs_xcpt_if = vs_walk_error || (vs_leaf_known && hit_cam && (!virt_exec_ok || !tlb_entries[hit_idx].virt_access));
-assign vs_xcpt_st = vs_walk_error || (vs_leaf_known && hit_cam && (!virt_write_ok || !tlb_entries[hit_idx].virt_access || !tlb_entries[hit_idx].virt_dirty));
-assign vs_xcpt_ld = vs_walk_error || (vs_leaf_known && hit_cam && (!virt_read_ok || !tlb_entries[hit_idx].virt_access));
+assign vs_xcpt_if = vs_walk_error || vs_leaf_xcpt_if;
+assign vs_xcpt_st = vs_walk_error || vs_leaf_xcpt_st;
+assign vs_xcpt_ld = vs_walk_error || vs_leaf_xcpt_ld;
+
+// The walk stopped on a page-table read outside mapped memory (sargantana#113
+// items 3 and 16). That is an access fault of the original access type, in any
+// stage: native, VS-stage, or G-stage (an Sv39x4 table, including the hgatp
+// root, for a VS page-table page or for the final GPA, also with vsatp=Bare).
+// The PTW flags a G-stage one as g_stage_error too; it must not become a
+// guest-page fault. A VS-leaf fault, found before the G-stage walk of the
+// leaf's GPA, still comes first (vs_leaf_known covers that walk).
+logic af_entry;
+assign af_entry = vm_enable && hit_cam && !tlb_entries[hit_idx].valid && tlb_entries[hit_idx].access_fault;
 
 logic native_entry;
 assign native_entry = ~(tlb_entries[hit_idx].vs_enable || tlb_entries[hit_idx].g_enable);
 
 logic xcpt_if, xcpt_st, xcpt_ld;
-assign xcpt_if = vm_enable && ((native_entry && ((tlb_hit && (!exec_ok || !tlb_entries[hit_idx].valid)) || tlb_entry_access_is_zero)) || vs_xcpt_if);
-assign xcpt_st = vm_enable && ((native_entry && ((tlb_hit && (!write_ok || !tlb_entries[hit_idx].valid)) || tlb_entry_access_is_zero || tlb_entry_dirty_is_zero)) || vs_xcpt_st);
-assign xcpt_ld = vm_enable && ((native_entry && ((tlb_hit && (!read_ok || !tlb_entries[hit_idx].valid)) || tlb_entry_access_is_zero)) || vs_xcpt_ld);
+assign xcpt_if = vm_enable && ((native_entry && ((tlb_hit && (!exec_ok || !tlb_entries[hit_idx].valid)) || tlb_entry_access_is_zero)) || vs_xcpt_if || af_entry);
+assign xcpt_st = vm_enable && ((native_entry && ((tlb_hit && (!write_ok || !tlb_entries[hit_idx].valid)) || tlb_entry_access_is_zero || tlb_entry_dirty_is_zero)) || vs_xcpt_st || af_entry);
+assign xcpt_ld = vm_enable && ((native_entry && ((tlb_hit && (!read_ok || !tlb_entries[hit_idx].valid)) || tlb_entry_access_is_zero)) || vs_xcpt_ld || af_entry);
 
 // G-stage (guest-page) faults, only when there is no VS-stage fault.
 logic guest_xcpt_if, guest_xcpt_st, guest_xcpt_ld;
-assign guest_xcpt_if = vm_enable && tlb_entries[hit_idx].g_enable && !vs_xcpt_if &&
+assign guest_xcpt_if = vm_enable && tlb_entries[hit_idx].g_enable && !vs_xcpt_if && !af_entry &&
                        ((tlb_hit && !exec_ok) || (hit_cam && tlb_entries[hit_idx].g_stage_error) || tlb_entry_access_is_zero);
-assign guest_xcpt_st = vm_enable && tlb_entries[hit_idx].g_enable && !vs_xcpt_st &&
+assign guest_xcpt_st = vm_enable && tlb_entries[hit_idx].g_enable && !vs_xcpt_st && !af_entry &&
                        ((tlb_hit && !write_ok) || (hit_cam && tlb_entries[hit_idx].g_stage_error) || tlb_entry_access_is_zero || tlb_entry_dirty_is_zero);
-assign guest_xcpt_ld = vm_enable && tlb_entries[hit_idx].g_enable && !vs_xcpt_ld &&
+assign guest_xcpt_ld = vm_enable && tlb_entries[hit_idx].g_enable && !vs_xcpt_ld && !af_entry &&
                        ((tlb_hit && !read_ok) || (hit_cam && tlb_entries[hit_idx].g_stage_error) || tlb_entry_access_is_zero);
 
 // PPN ASSIGNAMENT
@@ -593,11 +608,14 @@ assign tlb_cache_comm_o.resp.xcpt.store = xcpt_st;
 assign tlb_cache_comm_o.resp.xcpt.fetch = xcpt_if;
 // Qualifies the xcpt.* above: the walk failed on a page-table read outside
 // mapped memory, so the requester must report an access fault, not a page fault.
-// Gated on hitting an entry the PTW marked as an error, so it can never relabel
-// an unrelated page fault (a permission or A/D-bit fault) as an access fault.
-assign tlb_cache_comm_o.resp.access_fault = tlb_hit
-                                          & ~tlb_entries[hit_idx].valid
-                                          & tlb_entries[hit_idx].access_fault;
+// Gated on hitting an entry the PTW marked as an access fault, so it can never
+// relabel an unrelated page fault (a permission or A/D-bit fault) as an access
+// fault, and off when the VS leaf faults for this request first. The request
+// type picks the VS-leaf check (an HLVX data request is checked as a load here).
+logic vs_leaf_xcpt_req;
+assign vs_leaf_xcpt_req = cache_tlb_comm_i.req.instruction ? vs_leaf_xcpt_if :
+                          cache_tlb_comm_i.req.store       ? vs_leaf_xcpt_st : vs_leaf_xcpt_ld;
+assign tlb_cache_comm_o.resp.access_fault = af_entry & ~vs_leaf_xcpt_req;
 
 assign tlb_cache_comm_o.resp.guest_xcpt.load = guest_xcpt_ld;
 assign tlb_cache_comm_o.resp.guest_xcpt.store = guest_xcpt_st;
