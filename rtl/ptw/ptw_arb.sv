@@ -65,22 +65,9 @@ always_comb begin
     tlb_ptw_comm_o = '0;
     next_state = current_state;
 
-    ptw_itlb_comm_o.resp.valid = 1'b0;
-    ptw_itlb_comm_o.resp.error = 1'b0;
-    ptw_itlb_comm_o.resp.access_fault = 1'b0;
-    ptw_itlb_comm_o.resp.g_stage_error = 1'b0;
-    ptw_itlb_comm_o.resp.pte = '0;
-    ptw_itlb_comm_o.resp.guest_pte = '0;
-    ptw_itlb_comm_o.resp.level = '0;
-    ptw_itlb_comm_o.resp.virt_level = '0;
-    ptw_dtlb_comm_o.resp.valid = 1'b0;
-    ptw_dtlb_comm_o.resp.error = 1'b0;
-    ptw_dtlb_comm_o.resp.access_fault = 1'b0;
-    ptw_dtlb_comm_o.resp.g_stage_error = 1'b0;
-    ptw_dtlb_comm_o.resp.pte = '0;
-    ptw_dtlb_comm_o.resp.guest_pte = '0;
-    ptw_dtlb_comm_o.resp.level = '0;
-    ptw_dtlb_comm_o.resp.virt_level = '0;
+    // Default the whole response struct so new fields never infer latches.
+    ptw_itlb_comm_o.resp = '0;
+    ptw_dtlb_comm_o.resp = '0;
 
     ptw_itlb_comm_o.ptw_ready = 1'b0;
     ptw_dtlb_comm_o.ptw_ready = 1'b0;
@@ -145,6 +132,9 @@ always_comb begin
             end else begin
                 next_state = IDLE;
             end
+        end
+        default : begin
+            next_state = IDLE;
         end
     endcase
 end
