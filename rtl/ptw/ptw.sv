@@ -62,6 +62,7 @@ typedef enum logic [2:0] {
 
 // Signal declaration
 logic unsigned [$clog2(LEVELS)-1:0] count_d, count_q;
+localparam logic unsigned [$clog2(LEVELS)-1:0] LAST_LVL = $clog2(LEVELS)'(LEVELS-1);
 logic unsigned [$clog2(LEVELS)-1:0] vs_count_reg_d, vs_count_reg_q;
 logic unsigned [$clog2(LEVELS):0] count;
 
@@ -147,11 +148,12 @@ assign vpn_idx = vpn_req[count_q];
 // VPN indexation depending on the page level for G-stage
 genvar g_lvl;
 generate
-    assign g_vpn0_req = g_stage_only ? (r_req.vpn[VPN_MAX_SIZE-1:0] >> ((LEVELS-1)*PAGE_LVL_BITS)) : ({'0, vs_pte_addr_reg_q[SIZE_VADDR-1:12 + ((LEVELS-1)*PAGE_LVL_BITS)]});
+    assign g_vpn0_req = g_stage_only ? (PAGE_LVL_BITS+2)'(r_req.vpn[VPN_MAX_SIZE-1:0] >> ((LEVELS-1)*PAGE_LVL_BITS))
+                                     : (PAGE_LVL_BITS+2)'(vs_pte_addr_reg_q[SIZE_VADDR-1:12 + ((LEVELS-1)*PAGE_LVL_BITS)]);
     assign g_vpn_req[0] = '0;
     for (g_lvl = 1; g_lvl < LEVELS; g_lvl++) begin
         logic [VPN_MAX_SIZE-1:0] g_aux_vpn_req;
-        assign g_aux_vpn_req = ({'0, vs_pte_addr_reg_q[SIZE_VADDR-1:12 + ((LEVELS-g_lvl-1)*PAGE_LVL_BITS)]});
+        assign g_aux_vpn_req = VPN_MAX_SIZE'(vs_pte_addr_reg_q[SIZE_VADDR-1:12 + ((LEVELS-g_lvl-1)*PAGE_LVL_BITS)]);
         assign g_vpn_req[g_lvl] = g_stage_only ? vpn_req[g_lvl] : g_aux_vpn_req[PAGE_LVL_BITS-1:0];
     end
 endgenerate
@@ -188,6 +190,7 @@ assign pte.v = valid_pte_lvl[count_q];
 
 assign invalid_pte = ((pte.n && is_pte_leaf && (pte.ppn[NAPOT_BITS-1:0] != NAPOT_PPN_ENCODING)) ||
                       (dmem_ptw_comm_i.resp.data[60:54] != 7'b0) ||        // Bits Reserved [60:54]
+                      (is_pte_table && pte.n) ||                            // Non-leaf PTE: N (Svnapot) must be zero
                       (is_pte_table && (pte.pbmt != 2'b00)) ||              // Non-leaf PTE: PBMT must be zero
                       (is_pte_leaf  && (pte.pbmt == 2'b11)) ||              // PBMT=11 always reserved
                       (is_pte_leaf  && (pte.pbmt != 2'b00) && ~is_vs_stage && !csr_ptw_comm_i.menvcfg_pbmte) || // S/G-stage: PBMT reserved when menvcfg.PBMTE=0
@@ -229,7 +232,7 @@ always_ff @(posedge clk_i, negedge rstn_i) begin
     end else begin
         if ((current_state == S_WAIT) && dmem_ptw_comm_i.resp.valid) begin
             r_pte <= pte;
-        end else if ((current_state == S_REQ) && pte_cache_hit && (count_q < $unsigned(LEVELS-1)) && !(is_virtualized_env & is_vs_stage & ~allow_vs_req_q)) begin
+        end else if ((current_state == S_REQ) && pte_cache_hit && (count_q < LAST_LVL) && !(is_virtualized_env & is_vs_stage & ~allow_vs_req_q)) begin
             r_pte.ppn <= pte_cache_data; 
         end else if (ptw_ready & tlb_ptw_comm.req.valid) begin
             r_req <= tlb_ptw_comm.req;
@@ -261,6 +264,29 @@ pseudoLRU #(
     .replacement_idx_o(plru_eviction_idx)
 );
 
+// PTE (non-leaf) cache maintenance. Two fixes (komodo-fpga docs/fpga.md, user-space corruption):
+//  1. A flush (sfence.vma / hfence / satp write) used to be the last branch of the if/else chain,
+//     so a flush pulse that coincided with a fill or a hit update was silently dropped and stale
+//     non-leaf entries survived the fence. Flushes now take priority.
+//  2. A walk that is in flight when a flush happens keeps running (the TLB drops its result) and
+//     used to fill the cache afterwards with PTEs read before the fence. Such a walk no longer
+//     fills the cache.
+// A stale entry is tagged with the physical address of a page-table page that Linux frees and
+// reuses for another process: later walks then follow the old next-level table (spurious page
+// faults on valid mappings, wrong physical pages in user space).
+logic ptw_flush_any;
+logic walk_flushed_q;
+assign ptw_flush_any = csr_ptw_comm_i.flush | csr_ptw_comm_i.flush_satp | csr_ptw_comm_i.flush_vsatp | csr_ptw_comm_i.flush_hgatp;
+always_ff @(posedge clk_i, negedge rstn_i) begin
+    if (!rstn_i) begin
+        walk_flushed_q <= 1'b0;
+    end else if (current_state == S_READY) begin
+        walk_flushed_q <= 1'b0;                 // a walk that starts now reads after the fence
+    end else if (ptw_flush_any) begin
+        walk_flushed_q <= 1'b1;
+    end
+end
+
 always_ff @(posedge clk_i, negedge rstn_i) begin
     if (!rstn_i) begin
         for (int i = 0; i < PTW_CACHE_SIZE; i++) begin
@@ -269,30 +295,7 @@ always_ff @(posedge clk_i, negedge rstn_i) begin
         end
     end else begin
         access_hit <= 1'b0;
-        // Only cache non-leaf PTEs that the walk will actually follow: entries that raise a
-        // page fault (e.g. reserved A/D/U bits set on a non-leaf PTE) must never be cached,
-        // otherwise later walks take the S_REQ cache-hit shortcut and skip the invalid_pte
-        // check, losing the fault. Last-level entries are never consumed by that shortcut.
-        if (dmem_ptw_comm_i.resp.valid && is_pte_table && !invalid_pte &&
-            (count_q < $unsigned(LEVELS-1)) && !pte_cache_hit) begin
-            if (full_cache) begin
-                ptecache_entry[plru_eviction_idx].valid <= 1'b1;
-                ptecache_entry[plru_eviction_idx].g_enable <= is_virtualized_env & is_g_stage_q;
-                ptecache_entry[plru_eviction_idx].vs_enable <= is_virtualized_env & is_vs_stage;
-                ptecache_entry[plru_eviction_idx].tags <= pte_addr;
-                ptecache_entry[plru_eviction_idx].data <= pte.ppn;
-            end else begin
-                ptecache_entry[priorityEncoder_idx].valid <= 1'b1;
-                ptecache_entry[priorityEncoder_idx].g_enable <= is_virtualized_env & is_g_stage_q;
-                ptecache_entry[priorityEncoder_idx].vs_enable <= is_virtualized_env & is_vs_stage;
-                ptecache_entry[priorityEncoder_idx].tags <= pte_addr;
-                ptecache_entry[priorityEncoder_idx].data <= pte.ppn;
-            end
-        end
-        else if (pte_cache_hit && ((current_state == S_REQ) && !(is_virtualized_env & is_vs_stage & (~allow_vs_req_q)))) begin
-            access_hit <= 1'b1;
-        end
-        else if (csr_ptw_comm_i.flush) begin
+        if (csr_ptw_comm_i.flush) begin
             for (int i = 0; i < PTW_CACHE_SIZE; i++) begin
                 ptecache_entry[i].valid <= 1'b0;
             end
@@ -311,6 +314,29 @@ always_ff @(posedge clk_i, negedge rstn_i) begin
             for (int i = 0; i < PTW_CACHE_SIZE; i++) begin
                 if(ptecache_entry[i].g_enable) ptecache_entry[i].valid <= 1'b0;
             end
+        end
+        // Only cache non-leaf PTEs that the walk will actually follow: entries that raise a
+        // page fault (e.g. reserved A/D/U bits set on a non-leaf PTE) must never be cached,
+        // otherwise later walks take the S_REQ cache-hit shortcut and skip the invalid_pte
+        // check, losing the fault. Last-level entries are never consumed by that shortcut.
+        else if (dmem_ptw_comm_i.resp.valid && is_pte_table && !invalid_pte &&
+                 (count_q < LAST_LVL) && !pte_cache_hit && !walk_flushed_q) begin
+            if (full_cache) begin
+                ptecache_entry[plru_eviction_idx].valid <= 1'b1;
+                ptecache_entry[plru_eviction_idx].g_enable <= is_virtualized_env & is_g_stage_q;
+                ptecache_entry[plru_eviction_idx].vs_enable <= is_virtualized_env & is_vs_stage;
+                ptecache_entry[plru_eviction_idx].tags <= pte_addr;
+                ptecache_entry[plru_eviction_idx].data <= pte.ppn;
+            end else begin
+                ptecache_entry[priorityEncoder_idx].valid <= 1'b1;
+                ptecache_entry[priorityEncoder_idx].g_enable <= is_virtualized_env & is_g_stage_q;
+                ptecache_entry[priorityEncoder_idx].vs_enable <= is_virtualized_env & is_vs_stage;
+                ptecache_entry[priorityEncoder_idx].tags <= pte_addr;
+                ptecache_entry[priorityEncoder_idx].data <= pte.ppn;
+            end
+        end
+        else if (pte_cache_hit && ((current_state == S_REQ) && !(is_virtualized_env & is_vs_stage & (~allow_vs_req_q)))) begin
+            access_hit <= 1'b1;
         end
     end
 end
@@ -401,8 +427,7 @@ assign ptw_dmem_comm_o.req.cmd = M_XRD;
 assign ptw_dmem_comm_o.req.typ = MT_D;
 assign ptw_dmem_comm_o.req.addr = pte_addr;
 assign ptw_dmem_comm_o.req.kill = 1'b0;
-assign ptw_dmem_comm_o.req.data = { {(64-$bits(pte_wdata)){1'b0}},
-                                    pte_wdata.ppn, 
+assign ptw_dmem_comm_o.req.data = 64'({pte_wdata.ppn,
                                     pte_wdata.rfs, 
                                     pte_wdata.d,
                                     pte_wdata.a,
@@ -412,13 +437,17 @@ assign ptw_dmem_comm_o.req.data = { {(64-$bits(pte_wdata)){1'b0}},
                                     pte_wdata.w,
                                     pte_wdata.r,
                                     pte_wdata.v
-                                    };
+                                    });
 
 // TLB Response
 assign resp_err = (current_state == S_ERROR);
 assign resp_val = (current_state == S_DONE) || resp_err;
 
-assign r_resp_ppn = {{(64-(SIZE_VADDR-11)){1'b0}}, pte_addr[SIZE_VADDR:12]}; // pte_addr >> 12
+// PPN of the PTE the walk stopped at. This used to be pte_addr >> 12, which
+// equals r_pte.ppn in every state that reads it (S_DONE, S_ERROR, S_VS_TO_G,
+// S_G_TO_VS) but is only SIZE_VADDR+1 bits wide, so PPN bits 43:30 were lost and
+// a leaf above that range aliased onto a low physical address.
+assign r_resp_ppn = 64'(r_pte.ppn);
 genvar j;
 generate
     for (j = 0; j < (LEVELS-1); j++) begin
@@ -429,7 +458,7 @@ generate
                                     r_req.vpn[PAGE_LVL_BITS*(LEVELS-j-1)-1:0]};
         assign resp_ppn_lvl[j] = aux_resp_ppn_lvl[PPN_SIZE-1:0];
         
-        assign g_aux_resp_ppn_lvl = {'0, {r_resp_ppn[63:(LEVELS-j-1)*PAGE_LVL_BITS], vs_pte_addr_reg_q[PAGE_LVL_BITS*(LEVELS-j-1)-1+12:12]}};
+        assign g_aux_resp_ppn_lvl = 64'({r_resp_ppn[63:(LEVELS-j-1)*PAGE_LVL_BITS], vs_pte_addr_reg_q[PAGE_LVL_BITS*(LEVELS-j-1)-1+12:12]});
         assign g_resp_ppn_lvl[j] = g_aux_resp_ppn_lvl[PPN_SIZE-1:0];
     end
 endgenerate
@@ -444,6 +473,11 @@ assign ptw_tlb_comm.resp.valid = resp_val;
 assign ptw_tlb_comm.resp.error = resp_err;
 assign ptw_tlb_comm.resp.access_fault = access_fault_q;
 assign ptw_tlb_comm.resp.g_stage_error = resp_err & is_g_stage_q;
+assign ptw_tlb_comm.resp.vs_leaf = last_g_stage_q;
+// S_VS_TO_G loads vs_pte_addr_reg with the GPA the G-stage translates: the VS
+// PTE's GPA for a page-table read (low bits vpn_idx << 3), or the accessed
+// page (low bits 0) for the leaf. Only meaningful for the former.
+assign ptw_tlb_comm.resp.guest_pte_off = last_g_stage_q ? 12'b0 : 12'(vs_pte_addr_reg_q[11:0]);
 assign ptw_tlb_comm.resp.level = count_q;
 assign ptw_tlb_comm.resp.pte.n = r_pte.n;
 assign ptw_tlb_comm.resp.pte.pbmt = (r_pte.pbmt > guest_pte_q.pbmt) ? r_pte.pbmt : guest_pte_q.pbmt;
@@ -530,7 +564,7 @@ always_comb begin
         end
         S_REQ : begin
             ptw_dmem_comm_o.req.valid = 1'b1;
-            if (pte_cache_hit && (count_q < $unsigned(LEVELS-1))) begin
+            if (pte_cache_hit && (count_q < LAST_LVL)) begin
                 ptw_dmem_comm_o.req.valid = 1'b0;
                 pmu_ptw_hit_o = 1'b1;
                 count_d = count[1:0];
@@ -566,14 +600,19 @@ always_comb begin
             end else if (dmem_ptw_comm_i.resp.valid) begin
                 if (invalid_pte) begin
                     next_state = S_ERROR;
-                end else if (is_pte_table && (count_q < $unsigned(LEVELS-1))) begin
+                end else if (is_pte_table && (count_q < LAST_LVL)) begin
                     count_d = count[1:0];
                     pmu_ptw_miss_o = 1'b1;
                     next_state = S_REQ;
                     allow_vs_req_d = 1'b0;
                 end else if (is_pte_leaf) begin
                     next_state = S_DONE;
-                    if (is_virtualized_env & is_g_stage_q & ~last_g_stage_q) next_state = S_G_TO_VS;
+                    // G-stage leaf for a VS page-table page: the walk's implicit read
+                    // needs read permission (or execute with MXR) and A=1, otherwise
+                    // it is a guest-page fault.
+                    if (is_virtualized_env & is_g_stage_q & ~last_g_stage_q) begin
+                        next_state = (!(pte.r || (pte.x && csr_ptw_comm_i.mstatus.mxr)) || !pte.a) ? S_ERROR : S_G_TO_VS;
+                    end
                     if (is_virtualized_env & r_req.en_g & is_vs_stage) begin
                       last_g_stage_d = 1'b1;
                       next_state = S_VS_TO_G;
@@ -591,10 +630,19 @@ always_comb begin
           is_g_stage_d = 1'b1;
           if (g_stage_only) last_g_stage_d = 1'b1;
           vs_count_reg_d = count_q;
-          vs_pte_addr_reg_d = aux_pte_addr[SIZE_VADDR:0] ; // For Sv39: (r_pte.ppn << 12) + (vpn_idx << 3)
+          // GPA the G-stage has to translate next:
+          //  - VS leaf (last_g_stage_q): the GPA of the accessed page, resp_ppn,
+          //    which carries the VA bits below a VS superpage. Using the PTE
+          //    address here translated the superpage's base GPA instead.
+          //  - VS page-table read: the GPA of the PTE, (r_pte.ppn << 12) + (vpn_idx << 3).
+          vs_pte_addr_reg_d = last_g_stage_q ? (SIZE_VADDR+1)'({resp_ppn, 12'b0})
+                                             : aux_pte_addr[SIZE_VADDR:0];
           count_d = '0;
           virt_level_d   = count_q;
-          guest_pte_d.ppn = resp_ppn;
+          // Guest physical page reported on a guest-page fault (htval/mtval2):
+          // the accessed page for a VS leaf, the page-table page for a PTE read.
+          // resp_ppn and r_pte.ppn are full PPN_SIZE wide, so no GPA bits are lost.
+          guest_pte_d.ppn = last_g_stage_q ? resp_ppn : r_pte.ppn;
           guest_pte_d.rfs = r_pte.rfs;
           guest_pte_d.pbmt = g_stage_only ? 2'b00 : r_pte.pbmt;
           guest_pte_d.d = g_stage_only ? 1'b1 : r_pte.d;
