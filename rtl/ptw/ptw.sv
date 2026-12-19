@@ -608,10 +608,10 @@ always_comb begin
                 end else if (is_pte_leaf) begin
                     next_state = S_DONE;
                     // G-stage leaf for a VS page-table page: the walk's implicit read
-                    // needs read permission (or execute with MXR) and A=1, otherwise
-                    // it is a guest-page fault.
+                    // needs read permission and A=1, otherwise it is a guest-page
+                    // fault. MXR applies only to explicit loads.
                     if (is_virtualized_env & is_g_stage_q & ~last_g_stage_q) begin
-                        next_state = (!(pte.r || (pte.x && csr_ptw_comm_i.mstatus.mxr)) || !pte.a) ? S_ERROR : S_G_TO_VS;
+                        next_state = (!pte.r || !pte.a) ? S_ERROR : S_G_TO_VS;
                     end
                     if (is_virtualized_env & r_req.en_g & is_vs_stage) begin
                       last_g_stage_d = 1'b1;
